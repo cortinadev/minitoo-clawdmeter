@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+preview*.png
+test.png
+.venv/
+.DS_Store
+ditoo_clawdmeter/bin/
+tools/ditoo_send
