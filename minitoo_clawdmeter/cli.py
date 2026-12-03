@@ -1,0 +1,667 @@
+"""Command-line interface for minitoo-clawdmeter.
+
+`hook` is dispatched before argparse is even imported: it runs on every
+Claude Code tool call and must stay as cheap as possible. Everything heavy
+(Pillow via render, the device layer, urllib via usage) is imported lazily
+inside the commands that need it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+STATES = ("working", "waiting", "idle", "sleep", "error")  # == render.STATES
+ANIMATIONS = ("all", "attention", "off")
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+def _fail(message: str, code: int = 1):
+    print("error: %s" % message, file=sys.stderr)
+    sys.exit(code)
+
+
+def _overrides(args) -> dict:
+    """CLI flags that override config (None = flag not given)."""
+    keys = ("transport", "mac", "channel", "brightness", "animation", "usage", "usage_ttl", "stale_hours")
+    return {k: getattr(args, k) for k in keys if getattr(args, k, None) is not None}
+
+
+def _load_cfg(args) -> dict:
+    from . import config
+    return config.load(_overrides(args))
+
+
+def _device_error_types() -> tuple:
+    from .sync import transport_errors
+    return transport_errors()
+
+
+def _run_device(action, what: str):
+    """Run a device action; turn failures into one clear line, no traceback."""
+    errors = _device_error_types()
+    try:
+        return action()
+    except KeyboardInterrupt:
+        raise
+    except errors as exc:  # type: ignore[misc]
+        _fail("%s failed: %s" % (what, exc))
+    except ImportError as exc:
+        _fail("%s: device layer unavailable (%s)" % (what, exc))
+    except Exception as exc:  # noqa: BLE001
+        _fail("%s failed: %s: %s" % (what, exc.__class__.__name__, exc))
+
+
+def _lock_notice():
+    print("waiting for the device (a sync is in progress)...", file=sys.stderr)
+
+
+def _require_mac(cfg):
+    if not cfg.get("mac"):
+        _fail("no device configured. Run: minitoo-clawdmeter list-devices, then "
+              "minitoo-clawdmeter configure --mac XX-XX-XX-XX-XX-XX")
+
+
+def _fmt_minutes(minutes) -> str:
+    if minutes is None:
+        return "?"
+    minutes = int(minutes)
+    if minutes < 60:
+        return "%dm" % minutes
+    if minutes < 24 * 60:
+        h, m = divmod(minutes, 60)
+        return "%dh%02d" % (h, m) if m else "%dh" % h
+    d, rest = divmod(minutes, 24 * 60)
+    h = rest // 60
+    return "%dd%dh" % (d, h) if h else "%dd" % d
+
+
+def _fmt_usage(u) -> str:
+    if not u:
+        return "unavailable"
+    parts = []
+    for label, pct_key, reset_key in (("5h", "session_pct", "session_reset_min"), ("7d", "week_pct", "week_reset_min")):
+        pct = u.get(pct_key)
+        if pct is None and u.get(reset_key) is None:
+            parts.append("%s: n/a" % label)
+            continue
+        pct_txt = "?" if pct is None else "%.0f%%" % pct
+        parts.append("%s: %s (resets in %s)" % (label, pct_txt, _fmt_minutes(u.get(reset_key))))
+    return ", ".join(parts)
+
+
+def _fmt_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    return "%dh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+# --------------------------------------------------------------------------
+# scenes from CLI options (preview / show)
+# --------------------------------------------------------------------------
+def _scene_from_args(args, cfg) -> dict:
+    from . import sync
+
+    counts = {"working": 0, "waiting": 0, "idle": 0}
+    if args.state in counts:
+        counts[args.state] = 1
+    for key in counts:
+        value = getattr(args, key + "_count", None)
+        if value is not None:
+            counts[key] = max(0, value)
+
+    attention = args.attention
+    if attention is None and args.state == "waiting":
+        attention = "Permission needed!"
+
+    usage_data = None
+    if args.live_usage:
+        from . import usage
+        usage_data = usage.get_usage(cfg)
+    manual = {
+        "session_pct": args.session_pct, "session_reset_min": args.session_reset,
+        "week_pct": args.week_pct, "week_reset_min": args.week_reset,
+    }
+    if any(v is not None for v in manual.values()):
+        usage_data = dict(usage_data or {})
+        usage_data.update({k: v for k, v in manual.items() if v is not None})
+
+    return {
+        "state": args.state,
+        "counts": counts,
+        "attention": attention if args.state == "waiting" else None,
+        "usage": sync.quantize_usage(usage_data),
+        "animation": cfg["animation"],
+    }
+
+
+def _brightness_to_apply(cfg, force: bool = False):
+    from . import sync
+    want = cfg.get("brightness")
+    if want is None:
+        return None
+    if force or sync.read_sync_state().get("brightness") != want:
+        return want
+    return None
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+def cmd_configure(args):
+    from . import config
+    values = _overrides(args)
+    if values.get("mac"):
+        values["mac"] = values["mac"].strip().replace(":", "-").upper()
+    cfg = config.save(**values)
+    print("Saved config to %s:" % config.config_path())
+    print(json.dumps(cfg, indent=2))
+
+
+def _bluetooth_devices():
+    """[(name, address, connected)] from system_profiler (no blueutil needed)."""
+    import subprocess
+    try:
+        out = subprocess.run(["system_profiler", "SPBluetoothDataType", "-json"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _fail("could not run system_profiler: %s" % exc)
+    if out.returncode != 0:
+        _fail("system_profiler failed: %s" % (out.stderr.strip() or out.returncode))
+    try:
+        data = json.loads(out.stdout or "{}")
+    except ValueError:
+        _fail("could not parse system_profiler output")
+    return parse_bluetooth(data)
+
+
+def parse_bluetooth(data) -> list:
+    devices = []
+    for controller in data.get("SPBluetoothDataType", []) or []:
+        if not isinstance(controller, dict):
+            continue
+        for key, connected in (("device_connected", True), ("device_not_connected", False)):
+            for entry in controller.get(key, []) or []:
+                if not isinstance(entry, dict):
+                    continue
+                for name, props in entry.items():
+                    if isinstance(props, dict) and props.get("device_address"):
+                        devices.append((name, props["device_address"].replace(":", "-").upper(), connected))
+    return devices
+
+
+def cmd_list_devices(args):
+    devices = _bluetooth_devices()
+    if not devices:
+        print("No paired Bluetooth devices found.")
+        return
+    devices.sort(key=lambda d: (0 if "minitoo" in d[0].lower() else 1, not d[2], d[0].lower()))
+    print("Paired Bluetooth devices:")
+    match = None
+    for name, mac, connected in devices:
+        is_minitoo = "minitoo" in name.lower()
+        if is_minitoo and match is None:
+            match = mac
+        marker = "  <-- MiniToo" if is_minitoo else ""
+        print("  %-32s %s  %s%s" % (name, mac, "connected" if connected else "         ", marker))
+    if match:
+        print("\nConfigure with:  minitoo-clawdmeter configure --mac %s" % match)
+
+
+def cmd_preview(args):
+    from . import render
+    cfg = _load_cfg(args)
+    scene = _scene_from_args(args, cfg)
+    out = args.output or "preview-%s.png" % args.state
+    try:
+        render.save_preview(scene, out, scale=args.scale)
+    except Exception as exc:  # noqa: BLE001
+        _fail("could not render preview: %s: %s" % (exc.__class__.__name__, exc))
+    size = ""
+    try:
+        size = " (payload %d bytes)" % render.payload_size(scene)
+    except Exception:  # noqa: BLE001 -- informative only
+        pass
+    print("Wrote %s%s" % (out, size))
+    print("scene: %s" % json.dumps(scene, sort_keys=True))
+
+
+def cmd_show(args):
+    from . import sync
+    cfg = _load_cfg(args)
+    _require_mac(cfg)
+    scene = _scene_from_args(args, cfg)
+
+    def action():
+        with sync.device_lock(on_wait=_lock_notice):
+            result = sync.send_scene(scene, cfg, brightness=_brightness_to_apply(cfg))
+            # Remember what is on screen so the next sync repaints the real state.
+            sync.record_sent(scene, brightness=result["brightness_applied"], stats=result["stats"])
+            return result
+
+    result = _run_device(action, "show")
+    stats = result.get("stats") or {}
+    print("Showed %s (%s bytes in %.1fs)" % (args.state, stats.get("payload_bytes", "?"),
+                                              float(stats.get("elapsed_s") or 0)))
+    print("The next Claude Code event (or `minitoo-clawdmeter sync --force`) restores the live state.")
+
+
+def cmd_brightness(args):
+    from . import config, sync
+    cfg = _load_cfg(args)
+    _require_mac(cfg)
+    value = max(0, min(100, args.value))
+
+    def action():
+        with sync.device_lock(on_wait=_lock_notice):
+            with sync.open_device(cfg) as dev:
+                dev.set_brightness(value)
+            sync.record_sent(None, brightness=value)
+
+    _run_device(action, "brightness")
+    if args.no_save:
+        print("Set brightness: %d (not saved; the next sync re-applies the configured value)" % value)
+    else:
+        config.save(brightness=value)
+        print("Set brightness: %d (saved to config)" % value)
+
+
+TEST_SCENES = [
+    {"state": "working", "counts": {"working": 2, "waiting": 0, "idle": 1}, "attention": None,
+     "usage": {"session_pct": 34, "session_reset_min": 135, "week_pct": 12, "week_reset_min": 4680}},
+    {"state": "waiting", "counts": {"working": 1, "waiting": 1, "idle": 0}, "attention": "Permission needed!",
+     "usage": {"session_pct": 61, "session_reset_min": 45, "week_pct": 40, "week_reset_min": 1080}},
+    {"state": "idle", "counts": {"working": 0, "waiting": 0, "idle": 2}, "attention": None,
+     "usage": {"session_pct": 88, "session_reset_min": 20, "week_pct": 71, "week_reset_min": 600}},
+    {"state": "sleep", "counts": {"working": 0, "waiting": 0, "idle": 0}, "attention": None, "usage": None},
+    {"state": "error", "counts": {"working": 0, "waiting": 0, "idle": 0}, "attention": None,
+     "usage": {"session_pct": 100, "session_reset_min": 15, "week_pct": None, "week_reset_min": None}},
+]
+
+
+def cmd_test(args):
+    from . import sync
+    cfg = _load_cfg(args)
+    _require_mac(cfg)
+
+    def action():
+        with sync.device_lock(on_wait=_lock_notice):
+            for i, base in enumerate(TEST_SCENES):
+                scene = dict(base, animation=cfg["animation"])
+                print("  %s ..." % scene["state"], end="", flush=True)
+                try:
+                    result = sync.send_scene(scene, cfg, brightness=_brightness_to_apply(cfg) if i == 0 else None)
+                except BaseException:
+                    print(" failed", flush=True)  # end the progress line before the error
+                    raise
+                sync.record_sent(scene, brightness=result["brightness_applied"], stats=result["stats"])
+                stats = result["stats"] or {}
+                print(" ok (%.1fs)" % float(stats.get("elapsed_s") or 0))
+                if i + 1 < len(TEST_SCENES):
+                    time.sleep(args.delay)
+
+    _run_device(action, "test")
+    if args.no_restore:
+        print("Test complete.")
+        return
+    print("Test complete; restoring the live state...")
+    result = sync.run_sync(force=True, cfg=cfg)
+    if result["action"] == "failed":
+        _fail("restore failed: %s" % result.get("error"))
+
+
+def cmd_hook(args=None):
+    from .sync import run_hook
+    sys.exit(run_hook())
+
+
+def cmd_sync(args):
+    from . import sync
+    if args.retry:
+        # Started detached after a failed send; reloads the config on every attempt
+        # unless flags were given.
+        result = sync.run_retrier(cfg=_load_cfg(args) if _overrides(args) else None, use_alarm=True)
+        print("retry: %s" % result["action"])
+        return
+    cfg = _load_cfg(args)
+    result = sync.run_sync(force=args.force, cfg=cfg, use_alarm=True, schedule_retry=True)
+    action = result["action"]
+    if action == "queued-elsewhere":
+        print("Another sync is already queued; it will pick up the latest state.")
+    elif action == "unchanged":
+        print("Screen already up to date (%s)." % result["scene"]["state"])
+    elif action == "brightness":
+        print("Applied brightness %s." % result["brightness"])
+    elif action == "sent":
+        scene = result["scene"]
+        stats = result.get("stats") or {}
+        rounds = result.get("rounds") or 1
+        print("Sent %s %s, usage %s (%s bytes in %.1fs%s)" % (
+            scene["state"], scene["counts"], _fmt_usage(scene["usage"]),
+            stats.get("payload_bytes", "?"), float(stats.get("elapsed_s") or 0),
+            ", %d sends: the state changed meanwhile" % rounds if rounds > 1 else ""))
+    else:
+        retry = " (will retry in the background)" if result.get("retry") else ""
+        _fail("sync failed: %s%s" % (result.get("error"), retry))
+
+
+def cmd_status(args):
+    from . import config, hooks, state, sync, usage
+    cfg = _load_cfg(args)
+    now = time.time()
+    live, stale = state.load_sessions(cfg, now=now, cleanup=False)
+    agg = state.aggregate(live)
+
+    if args.json:
+        print(json.dumps({
+            "config": cfg, "sessions": live, "stale_sessions": stale, "aggregate": agg,
+            "usage_cache": usage.read_cache(), "sync_state": sync.read_sync_state(),
+            "hooks": hooks.installed_events(),
+        }, indent=2, default=str))
+        return
+
+    print("Config   : %s%s" % (config.config_path(), "" if config.file_exists() else " (not created yet)"))
+    print("Device   : %s (%s)  brightness=%s  animation=%s" % (
+        cfg.get("mac") or "NOT CONFIGURED", cfg["transport"], cfg.get("brightness"), cfg["animation"]))
+    print("Usage    : %s, ttl %ss, stale sessions after %sh" % (
+        "on" if cfg["usage"] else "off", int(cfg["usage_ttl"]), cfg["stale_hours"]))
+
+    print("\nSessions (%d live%s):" % (len(live), ", %d stale" % len(stale) if stale else ""))
+    for sess in live + stale:
+        tag = (" DEAD (Claude Code process gone)" if sess.get("dead") else " STALE") if sess in stale else ""
+        extra = ' "%s"' % sess["attention"] if sess.get("attention") else ""
+        print("  %-8s %-9s %6s ago  %s%s%s" % (
+            str(sess.get("session_id", ""))[:8], sess.get("state"), _fmt_age(now - sess["ts"]),
+            sess.get("cwd") or "?", extra, tag))
+    counts = agg["counts"]
+    print("Aggregate: %s (working %d, waiting %d, idle %d)%s" % (
+        agg["state"], counts["working"], counts["waiting"], counts["idle"],
+        ' "%s"' % agg["attention"] if agg["attention"] else ""))
+
+    cache = usage.read_cache()
+    if not cfg["usage"]:
+        print("\nUsage cache: disabled")
+    elif not cache:
+        print("\nUsage cache: empty (filled by the next sync)")
+    else:
+        summary = usage.summarize(cache.get("raw"), now) if cache.get("raw") else None
+        fetched = cache.get("fetched_at")
+        age = "fetched %s ago" % _fmt_age(now - fetched) if fetched else "never fetched"
+        err = "  last error: %s" % cache["error"] if cache.get("error") else ""
+        print("\nUsage cache: %s (%s)%s" % (_fmt_usage(summary), age, err))
+
+    st = sync.read_sync_state()
+    if st.get("signature"):
+        print("\nLast sent: %s ago" % _fmt_age(now - float(st.get("sent_at") or now)))
+        print("  signature: %s" % st["signature"])
+    else:
+        print("\nLast sent: nothing sent yet")
+    if st.get("brightness") is not None:
+        print("  brightness applied: %s" % st["brightness"])
+    if st.get("error"):
+        print("  last failure %s ago: %s" % (_fmt_age(now - float(st.get("failed_at") or now)), st["error"]))
+        if os.path.exists(config.data_path(sync.RETRY_LOCK)) and not sync.lock_free(sync.RETRY_LOCK):
+            print("  a background retry is pending")
+    # Same scene a sync would build now, but without deleting stale sessions.
+    current = state.scene_core(agg, cfg)
+    cached_usage = usage.summarize(cache.get("raw"), now) if cache and cache.get("raw") and cfg["usage"] else None
+    current["usage"] = sync.quantize_usage(cached_usage)
+    in_sync = sync.signature(current) == st.get("signature")
+    print("  screen %s" % ("matches the current state" if in_sync else "differs from the current state (next sync will send)"))
+
+    events = hooks.installed_events()
+    missing = [e for e in hooks.EVENTS if e not in events]
+    print("\nHooks    : %s" % ("installed" if not missing else
+                               "missing %s (run install-hooks)" % ", ".join(missing)))
+    print("Log      : %s" % config.data_path(sync.LOG_NAME))
+
+
+def _check(label, ok, detail="", level=None):
+    level = level or ("OK" if ok else "FAIL")
+    print("  [%-4s] %s%s" % (level, label, (": " + detail) if detail else ""))
+    return level
+
+
+def cmd_doctor(args):
+    from . import config, hooks, sync
+    results = []
+    cfg = _load_cfg(args)
+
+    print("Config")
+    path = config.config_path()
+    if not config.file_exists():
+        results.append(_check("config file", False, "%s missing (run configure)" % path, "WARN"))
+    else:
+        try:
+            with open(path) as fh:
+                json.load(fh)
+            results.append(_check("config file", True, path))
+        except (OSError, ValueError) as exc:
+            results.append(_check("config file", False, "%s unreadable: %s" % (path, exc)))
+    results.append(_check("transport", cfg["transport"] in config.TRANSPORTS, cfg["transport"]))
+    results.append(_check("device MAC", bool(cfg.get("mac")), cfg.get("mac") or "not set (run list-devices / configure)"))
+    print("  [info] animation=%s brightness=%s usage=%s ttl=%ss stale=%sh" % (
+        cfg["animation"], cfg.get("brightness"), cfg["usage"], int(cfg["usage_ttl"]), cfg["stale_hours"]))
+
+    print("Software")
+    try:
+        import PIL
+        results.append(_check("Pillow", True, PIL.__version__))
+    except ImportError:
+        results.append(_check("Pillow", False, "not installed for %s" % sys.executable))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    helper = os.path.join(root, "minitoo_clawdmeter", "bin", "minitoo_send")
+    source = os.path.join(root, "tools", "minitoo_send.swift")
+    if cfg["transport"] == "macos":
+        if not os.path.isfile(helper):
+            results.append(_check("native helper", False, "%s missing (run tools/build_native.sh)" % helper))
+        elif not os.access(helper, os.X_OK):
+            results.append(_check("native helper", False, "%s is not executable" % helper))
+        elif os.path.exists(source) and os.path.getmtime(source) > os.path.getmtime(helper):
+            results.append(_check("native helper", False, "older than %s (rebuild with tools/build_native.sh)" % source, "WARN"))
+        else:
+            results.append(_check("native helper", True, helper))
+
+    print("Claude Code")
+    events = hooks.installed_events()
+    missing = [e for e in hooks.EVENTS if e not in events]
+    if not missing:
+        results.append(_check("hooks", True, "%s (%s)" % (", ".join(events), hooks.settings_path())))
+    else:
+        results.append(_check("hooks", False, "missing %s in %s (run install-hooks)" % (
+            ", ".join(missing), hooks.settings_path()), "WARN"))
+    if cfg["usage"]:
+        from . import usage
+        has_token = bool(usage.get_token())
+        results.append(_check("OAuth token for usage", has_token, "found" if has_token else
+                              "not found (usage bars will be empty)", None if has_token else "WARN"))
+    else:
+        print("  [info] usage display disabled")
+
+    print("Device")
+    if args.no_ping:
+        print("  [skip] ping (--no-ping)")
+    elif not cfg.get("mac"):
+        results.append(_check("ping", False, "no MAC configured"))
+    else:
+        def ping():
+            with sync.device_lock(on_wait=_lock_notice):
+                start = time.time()
+                with sync.open_device(cfg) as dev:
+                    volume = dev.get_volume()
+                return volume, time.time() - start
+        try:
+            volume, elapsed = ping()
+            if volume is None:
+                results.append(_check("ping (get_volume)", False, "no answer in %.1fs" % elapsed, "WARN"))
+            else:
+                results.append(_check("ping (get_volume)", True, "volume=%s in %.1fs" % (volume, elapsed)))
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- report, do not trace
+            results.append(_check("ping (get_volume)", False, "%s: %s" % (exc.__class__.__name__, exc)))
+
+    fails = results.count("FAIL")
+    warns = results.count("WARN")
+    print("\n%s" % ("All good." if not fails and not warns else "%d problem(s), %d warning(s)." % (fails, warns)))
+    if fails:
+        sys.exit(1)
+
+
+def cmd_watch_usage(args):
+    from . import sync
+    cfg = _load_cfg(args)
+    interval = args.interval if args.interval is not None else max(30, int(cfg["usage_ttl"]))
+    if not cfg["usage"]:
+        _fail("usage display is disabled in config (configure --usage)")
+    print("Refreshing usage and syncing every %ss (Ctrl-C to stop)..." % interval)
+    try:
+        while True:
+            result = sync.run_sync(cfg=_load_cfg(args), use_alarm=True)  # reload: config may change
+            scene = result.get("scene") or {}
+            line = "  %s  %s  -> %s" % (time.strftime("%H:%M:%S"), _fmt_usage(scene.get("usage")), result["action"])
+            if result.get("error"):
+                line += " (%s)" % result["error"]
+            print(line, flush=True)
+            if args.once:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nstopped.")
+
+
+def cmd_install_hooks(args):
+    from .hooks import SettingsError, install_hooks
+    try:
+        install_hooks(remove=False, path=args.settings)
+    except (SettingsError, OSError) as exc:
+        _fail(str(exc))
+
+
+def cmd_uninstall_hooks(args):
+    from .hooks import SettingsError, install_hooks
+    try:
+        install_hooks(remove=True, path=args.settings)
+    except (SettingsError, OSError) as exc:
+        _fail(str(exc))
+
+
+# --------------------------------------------------------------------------
+# parser
+# --------------------------------------------------------------------------
+def build_parser():
+    import argparse
+
+    def pct(value):
+        number = float(value)
+        if not 0 <= number <= 100:
+            raise argparse.ArgumentTypeError("must be 0-100")
+        return number
+
+    dev = argparse.ArgumentParser(add_help=False)
+    g = dev.add_argument_group("device overrides (flag > MINITOO_* env > config file)")
+    g.add_argument("--transport", choices=["macos", "rfcomm"])
+    g.add_argument("--mac", help="Bluetooth MAC, e.g. AA-BB-CC-DD-EE-FF")
+    g.add_argument("--channel", type=int, help="RFCOMM channel (1 on the MiniToo)")
+
+    app = argparse.ArgumentParser(add_help=False)
+    g = app.add_argument_group("display overrides (flag > MINITOO_* env > config file)")
+    g.add_argument("--brightness", type=int, help="0-100, sent only when it changes")
+    g.add_argument("--animation", choices=ANIMATIONS, help="animate all states, only attention, or none")
+    g.add_argument("--usage", dest="usage", action="store_true", default=None, help="show 5h/7d usage")
+    g.add_argument("--no-usage", dest="usage", action="store_false", help="hide usage, never call the API")
+    g.add_argument("--usage-ttl", type=float, help="seconds a fetched usage value is reused (default 300)")
+    g.add_argument("--stale-hours", type=float, help="sessions idle this long are dropped (default 12)")
+
+    scene = argparse.ArgumentParser(add_help=False)
+    scene.add_argument("state", choices=STATES)
+    g = scene.add_argument_group("scene")
+    g.add_argument("--working", dest="working_count", type=int, metavar="N", help="sessions working")
+    g.add_argument("--waiting", dest="waiting_count", type=int, metavar="N", help="sessions waiting")
+    g.add_argument("--idle", dest="idle_count", type=int, metavar="N", help="sessions idle")
+    g.add_argument("--attention", metavar="TEXT", help="message when state is waiting")
+    g.add_argument("--session-pct", type=pct, metavar="PCT", help="5-hour usage 0-100")
+    g.add_argument("--session-reset", type=int, metavar="MIN", help="minutes until the 5-hour reset")
+    g.add_argument("--week-pct", type=pct, metavar="PCT", help="7-day usage 0-100")
+    g.add_argument("--week-reset", type=int, metavar="MIN", help="minutes until the 7-day reset")
+    g.add_argument("--live-usage", action="store_true", help="start from the real (cached) usage")
+
+    p = argparse.ArgumentParser(prog="minitoo-clawdmeter",
+                                description="Claude Code sessions and usage on a Divoom MiniToo")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    c = sub.add_parser("configure", parents=[dev, app], help="save settings to the config file")
+    c.set_defaults(func=cmd_configure)
+
+    sub.add_parser("list-devices", help="list paired Bluetooth devices (find the MiniToo MAC)").set_defaults(
+        func=cmd_list_devices)
+
+    c = sub.add_parser("preview", parents=[scene, app], help="render a scene to .png/.gif (no device)")
+    c.add_argument("--scale", type=int, default=4)
+    c.add_argument("-o", "--output", help="output file (.png or .gif); default preview-<state>.png")
+    c.set_defaults(func=cmd_preview)
+
+    c = sub.add_parser("show", parents=[scene, dev, app], help="send a manual scene to the device")
+    c.set_defaults(func=cmd_show)
+
+    c = sub.add_parser("brightness", parents=[dev], help="set brightness 0-100 (and save it)")
+    c.add_argument("value", type=int)
+    c.add_argument("--no-save", action="store_true", help="do not store it in the config")
+    c.set_defaults(func=cmd_brightness)
+
+    c = sub.add_parser("test", parents=[dev, app], help="cycle through every state on the device")
+    c.add_argument("--delay", type=float, default=2.0, help="seconds between states")
+    c.add_argument("--no-restore", action="store_true", help="leave the last test scene on screen")
+    c.set_defaults(func=cmd_test)
+
+    sub.add_parser("hook", help="handle a Claude Code hook event on stdin (used by the hooks)").set_defaults(
+        func=cmd_hook)
+
+    c = sub.add_parser("sync", parents=[dev, app], help="send the current state if the screen is out of date")
+    c.add_argument("--force", action="store_true", help="send even if nothing changed")
+    c.add_argument("--retry", action="store_true", help=argparse.SUPPRESS)  # internal: the background retrier
+    c.set_defaults(func=cmd_sync)
+
+    c = sub.add_parser("status", parents=[app], help="sessions, aggregate, cached usage, last sent (no device)")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_status)
+
+    c = sub.add_parser("doctor", parents=[dev, app], help="check config, helper, hooks and ping the device")
+    c.add_argument("--no-ping", action="store_true", help="do not talk to the device")
+    c.set_defaults(func=cmd_doctor)
+
+    c = sub.add_parser("watch-usage", parents=[dev, app], help="refresh usage periodically and sync")
+    c.add_argument("--interval", type=int, help="seconds between refreshes (default: usage_ttl)")
+    c.add_argument("--once", action="store_true")
+    c.set_defaults(func=cmd_watch_usage)
+
+    for name, func, verb in (("install-hooks", cmd_install_hooks, "add"),
+                             ("uninstall-hooks", cmd_uninstall_hooks, "remove")):
+        c = sub.add_parser(name, help="%s our hooks in ~/.claude/settings.json" % verb)
+        c.add_argument("--settings", metavar="PATH",
+                       help="settings file to edit (default: $MINITOO_CLAUDE_SETTINGS or ~/.claude/settings.json)")
+        c.set_defaults(func=func)
+
+    return p
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["hook"]:
+        cmd_hook()  # fast path: no argparse, exits 0
+    args = build_parser().parse_args(argv)
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

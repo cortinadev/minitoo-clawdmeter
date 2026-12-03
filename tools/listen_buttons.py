@@ -1,101 +1,97 @@
 #!/usr/bin/env python3
-"""Listen for Ditoo button/lever presses and log them.
+"""Passively log what the MiniToo sends on its app channel (button hunting).
 
-Runs the native macOS RFCOMM helper in a long-lived listen session and
-decodes the known button/lever signatures (identified by live testing):
+Opens the channel (sending only the read-only volume probe), then listens and
+prints every frame the device sends, decoding the ones we understand:
 
-  type 0x09 -> volume button (+/-): payload holds the new volume level
-  type 0x46 -> brightness button: device echoes a full view/state dump
-  type 0xbd -> lever pulled: device reports switching to a built-in design
+  04 09 55 <level>  volume level (also the answer to our probe)
+  04 bd 55 ...      "shown/switched" status report (seen after an upload)
+  04 f7 55 ...      periodic keepalive (hidden unless --keepalives)
 
-M and the arrow buttons don't emit anything over Bluetooth (local-only),
-so they can't be detected this way.
+Which physical controls of the MiniToo emit anything over Bluetooth has NOT
+been mapped yet; unknown frames are printed raw so they can be identified.
+Nothing but the volume query is ever sent.
+
+The device accepts one client at a time, so this holds the same device lock
+as `minitoo-clawdmeter sync` while it listens: display updates wait (and give
+up after a few minutes) until it exits.
 
 Usage:
-    python3 tools/listen_buttons.py [MAC] [--log FILE]
-
-Ctrl-C to stop.
+    python3 tools/listen_buttons.py [--mac MAC] [--seconds 600] [--keepalives] [--log FILE]
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import os
-import re
-import subprocess
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-BINARY = os.path.join(os.path.dirname(HERE), "ditoo_clawdmeter", "bin", "ditoo_send")
-RX_RE = re.compile(r"RX ([0-9a-f ]+)")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from minitoo_clawdmeter import config, protocol  # noqa: E402
+from minitoo_clawdmeter.transport import TransportError, make_transport  # noqa: E402
 
 _last_volume = {"value": None}
 
 
-def decode(hexbytes: str) -> str:
-    b = bytes.fromhex(hexbytes.replace(" ", ""))
-    # frame: 01 len_lo len_hi 04 <type> 55 ...data... cksum_lo cksum_hi 02
-    if len(b) < 6 or b[0] != 0x01 or b[3] != 0x04:
-        return f"unknown frame: {hexbytes}"
-    kind = b[4]
-    data = b[6:-3]
-    if kind == 0x09:
-        level = data[0] if data else None
-        prev = _last_volume["value"]
-        direction = ""
-        if prev is not None and level is not None:
-            if level > prev:
-                direction = " (+ pressed)"
-            elif level < prev:
-                direction = " (- pressed)"
+def decode(frame: bytes) -> str:
+    parsed = protocol.parse_response(frame)
+    if parsed is None:
+        return f"unknown frame: {frame.hex(' ')}"
+    cmd, status, data = parsed
+    if cmd == protocol.CMD_GET_VOLUME and data:
+        level, prev = data[0], _last_volume["value"]
         _last_volume["value"] = level
-        return f"VOLUME button -> level={level}{direction}"
-    if kind == 0x46:
-        return f"BRIGHTNESS button -> view/state changed ({len(data)} bytes)"
-    if kind == 0xBD:
-        return "LEVER pulled"
-    return f"unknown event type=0x{kind:02x} data={data.hex(' ')}"
+        change = "" if prev is None or prev == level else f" (was {prev})"
+        return f"VOLUME level={level}{change}"
+    if cmd == protocol.RESP_KEEPALIVE:
+        return f"keepalive data={data.hex(' ')}"
+    if cmd == protocol.RESP_SHOWN:
+        return f"STATUS 0xbd data={data.hex(' ')}"
+    return f"event cmd=0x{cmd:02x} status=0x{status:02x} data={data.hex(' ')}"
+
+
+def _device_lock():
+    try:
+        from minitoo_clawdmeter.sync import device_lock
+    except Exception:  # noqa: BLE001 -- the app layer may be absent/changing
+        print("(device lock unavailable: not coordinating with sync)", file=sys.stderr)
+        return contextlib.nullcontext()
+    return device_lock(on_wait=lambda: print("waiting for the device lock...", file=sys.stderr))
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("mac", nargs="?", default=os.environ.get("DITOO_MAC"),
-                     help="Ditoo Bluetooth MAC (e.g. 11-75-58-f3-0b-65)")
-    ap.add_argument("--log", default=os.path.expanduser("~/.config/ditoo-clawdmeter/buttons.log"))
+    cfg = config.load()
+    ap = argparse.ArgumentParser(description="Log frames sent by the MiniToo.")
+    ap.add_argument("--mac", default=cfg.get("mac"), help="MiniToo MAC (default: from config)")
+    ap.add_argument("--seconds", type=float, default=600.0, help="how long to listen")
+    ap.add_argument("--keepalives", action="store_true", help="also print keepalive frames")
+    ap.add_argument("--log", default=config.data_path("buttons.log"))
     args = ap.parse_args()
-
     if not args.mac:
-        sys.exit("usage: listen_buttons.py <MAC>  (or set DITOO_MAC)")
-    if not os.path.exists(BINARY):
-        sys.exit(f"native helper not found at {BINARY}; run tools/build_native.sh first")
+        sys.exit("no MAC: pass --mac or run `minitoo-clawdmeter configure --mac ...`")
 
+    transport = make_transport(cfg.get("transport") or "macos", args.mac, cfg.get("channel") or 1)
     os.makedirs(os.path.dirname(args.log), exist_ok=True)
-    print(f"Listening for Ditoo button events (Ctrl-C to stop). Logging to {args.log}")
+    print(f"Listening for {args.seconds:.0f}s (Ctrl-C to stop). Logging to {args.log}")
+    with open(args.log, "a") as logf:
+        def on_rx(frame: bytes):
+            entry = f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {decode(frame)}"
+            print(entry, flush=True)
+            logf.write(entry + "\n")
+            logf.flush()
 
-    proc = subprocess.Popen(
-        [BINARY, args.mac, "-", "86400", "6"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-    )
-    try:
-        with open(args.log, "a") as logf:
-            for line in proc.stdout:
-                line = line.rstrip("\n")
-                m = RX_RE.search(line)
-                if not m:
-                    if "channel open OK" in line or "LISTENING" in line or "resolved" in line:
-                        print(line)
-                    continue
-                event = decode(m.group(1))
-                ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                entry = f"[{ts}] {event}"
-                print(entry)
-                logf.write(entry + "\n")
-                logf.flush()
-    except KeyboardInterrupt:
-        print("\nstopping.")
-    finally:
-        proc.terminate()
+        try:
+            with _device_lock():
+                transport.run_job([], listen=args.seconds, on_rx=on_rx,
+                                  show_keepalives=args.keepalives)
+        except TransportError as exc:
+            sys.exit(f"error: {exc}")
+        except KeyboardInterrupt:
+            print("\nstopped.")
 
 
 if __name__ == "__main__":

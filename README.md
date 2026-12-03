@@ -1,243 +1,291 @@
-# ditoo-clawdmeter
+# minitoo-clawdmeter
 
-Shows Claude Code's live usage on a **Divoom Ditoo**'s 16x16 pixel display,
-with a friendly mascot in the middle of a color-coded usage ring. Inspired by
-[Clawdmeter](https://github.com/HermannBjorgvin/Clawdmeter).
+Claude Code status on a **Divoom MiniToo** (160x128 TFT): Clawd plus the
+combined state of every Claude Code session open on your computer, and your
+5-hour and 7-day usage meters. When a session needs you, a big alert takes
+over the screen.
 
-![preview](previews/redesign.png)
+![All screens, rendered with the bundled static sprites](previews/states.png)
 
-No API key needed beyond your existing Claude Code login. Hooks into Claude
-Code so the display updates automatically as you work.
+*Unofficial. Not affiliated with or endorsed by Anthropic or Divoom.* A fork of
+[ismkdc/ditoo-clawdmeter](https://github.com/ismkdc/ditoo-clawdmeter), ported
+from the Divoom Ditoo (16x16 LED matrix) to the MiniToo. See
+[Credits and licensing](#credits-and-licensing), including an important note
+about Clawd.
 
----
+## What to expect
 
-## What it shows
+This is a status board, not a real-time display. Measured on a MiniToo
+(firmware 2.4.0) with macOS:
 
-| Event | On screen |
-|---|---|
-| You submit a prompt | **working**: mascot at a laptop |
-| Claude finishes and stops | **usage ring**: mascot plus your real 5-hour usage percentage, colored green, yellow, orange, or red |
-| Session ends | **sleep**: mascot with eyes closed |
+- **Each update takes about 4 s.** Roughly 2 s of that is opening the Bluetooth
+  channel (the first attempt always times out and is retried).
+- **Whatever was sent stays on screen, looping, until the next send.** Observed
+  for more than half an hour.
+- **The MiniToo can stay connected as a speaker.** You do not need to disconnect
+  the audio.
+- **Only one client can talk to it at a time.** While an update is being sent,
+  the Divoom app cannot connect.
+- Usage numbers come from a tiny API request (see [Usage](#usage-meters)).
 
----
+## How it works
 
-## Prerequisites
+```
+Claude Code hooks -> minitoo-clawdmeter hook   fast: records this session's state
+                          |  (only if the screen should change)
+                          v
+                  minitoo-clawdmeter sync      detached; lock + signature of the
+                          |                    last thing sent; sends only on change
+                          v
+        render.py (Pillow) -> protocol.py -> tools/minitoo_send.swift (RFCOMM)
+```
 
-- **macOS** (the native transport uses IOBluetooth; on Linux there's a
-  BlueZ-based path instead, see below).
-- **Xcode Command Line Tools**, for `swiftc` (compiles the native Bluetooth
-  helper). Install with:
-  ```bash
-  xcode-select --install
-  ```
-- **Python 3.9+** with `pip3`.
-- **Homebrew** (recommended), to install `blueutil`:
-  ```bash
-  brew install blueutil
-  ```
-  `blueutil` is only needed for the `list-devices` command, which finds the
-  Ditoo's Bluetooth MAC address for you. You can skip it and find the MAC
-  manually in System Settings > Bluetooth if you prefer.
-- A **Divoom Ditoo**, paired over Bluetooth.
+The hook never touches Bluetooth or the network, so it does not slow Claude
+Code down. Sync runs separately, takes a device lock, and skips the send when
+the scene is identical to what the screen already shows.
 
----
+## Requirements
+
+- A Divoom MiniToo, paired with your computer (it can also be in use as a
+  speaker).
+- **macOS** with Xcode Command Line Tools (`xcode-select --install`) to
+  compile the Bluetooth helper. This is the only tested transport.
+- Python 3.9+ and [Pillow](https://pypi.org/project/Pillow/).
+- [Claude Code](https://claude.com/claude-code), logged in.
+- Linux has an untested `rfcomm` transport (BlueZ socket); see
+  [Limitations](#limitations).
 
 ## Install
 
 ```bash
-git clone <this repo>
-cd ditoo-clawdmeter
-
-# Install the one Python dependency:
-pip3 install -r requirements.txt
-
-# Build the native macOS Bluetooth helper:
-tools/build_native.sh
+git clone https://github.com/cortinadev/minitoo-clawdmeter.git
+cd minitoo-clawdmeter
+pip3 install -r requirements.txt     # Pillow
+tools/build_native.sh                # compiles minitoo_clawdmeter/bin/minitoo_send
 ```
 
-`tools/build_native.sh` runs `swiftc` and drops the compiled binary at
-`ditoo_clawdmeter/bin/ditoo_send`. If this step fails with a message about a
-missing compiler, run `xcode-select --install` first and try again.
+Run it from the checkout with `./minitoo-clawdmeter` (no install step), or
+`pip install .` to get a `minitoo-clawdmeter` command. The hooks pin the
+absolute path of the checkout and of the Python interpreter that ran
+`install-hooks`, so keep the folder where it is, and install Pillow for that
+same interpreter.
 
-Two ways to run the CLI from here:
+## Connect and configure
 
-- **No install**: use the launcher script directly, `./ditoo-clawdmeter <command>`.
-- **Installed on PATH**: `pip3 install -e .`, then use `ditoo-clawdmeter <command>` from anywhere.
+1. Pair the MiniToo in System Settings > Bluetooth.
+2. Find its MAC address:
+   ```bash
+   ./minitoo-clawdmeter list-devices
+   ```
+   The MiniToo is flagged and the matching `configure` command is printed.
+3. Save it:
+   ```bash
+   ./minitoo-clawdmeter configure --mac AA-BB-CC-DD-EE-FF
+   ```
+4. Check everything (config, helper, hooks, OAuth token, and a read-only ping
+   to the device):
+   ```bash
+   ./minitoo-clawdmeter doctor
+   ```
+   `doctor --no-ping` skips the device.
+5. Optionally cycle through every screen on the device: `./minitoo-clawdmeter test`.
 
-The rest of this guide uses `./ditoo-clawdmeter`; swap in `ditoo-clawdmeter`
-if you installed it on your PATH.
+macOS may ask to allow Bluetooth access for your terminal the first time.
 
-Try the visuals before touching any hardware:
+## Hook it into Claude Code
 
 ```bash
-./ditoo-clawdmeter preview gauge --percent 82 --state working -o test.png
-./ditoo-clawdmeter preview waiting -o test.png
+./minitoo-clawdmeter install-hooks
 ```
 
-Each command writes a PNG you can open to see what the 16x16 frame looks
-like, scaled up.
+This adds one command to each of `SessionStart`, `UserPromptSubmit`,
+`PostToolUse`, `Notification`, `Stop` and `SessionEnd` in
+`~/.claude/settings.json`. Other hooks and settings are kept, a timestamped
+backup is written first, and running it again changes nothing. Remove them with
+`uninstall-hooks`. Use `--settings PATH` (or `MINITOO_CLAUDE_SETTINGS`) to edit
+another settings file.
 
----
+Restart running Claude Code sessions (or open `/hooks`) so they pick up the
+change.
 
-## Connecting to the Ditoo (macOS)
+## What you see
 
-1. **Pause any music** playing through the Ditoo. Active audio streaming can
-   block or delay the Bluetooth channel the display uses; see Troubleshooting
-   below if connections seem flaky.
-2. **Pair the Ditoo** in System Settings > Bluetooth, if you haven't already.
-3. **Find its MAC address:**
-   ```bash
-   ./ditoo-clawdmeter list-devices
-   ```
-   This lists your paired Bluetooth devices and flags the one with "ditoo" in
-   its name. Copy the MAC address shown (format `11-75-58-f3-0b-65`).
-4. **Configure the device:**
-   ```bash
-   ./ditoo-clawdmeter configure --transport macos --mac 11-75-58-f3-0b-65 --brightness 80
-   ```
-   Replace the MAC with the one from step 3. This writes
-   `~/.config/ditoo-clawdmeter/config.json`, so you only need to do this once.
-5. **Test the connection:**
-   ```bash
-   ./ditoo-clawdmeter test
-   ```
-   This cycles through every status and usage gauge on the physical screen.
-   If you see the mascot animate through its states, you're set up correctly.
+Several sessions are collapsed into one state, in this priority:
+**waiting > working > idle > sleep**.
 
-### Linux / Raspberry Pi
+| State | When | Screen |
+|---|---|---|
+| waiting | any session needs you (permission prompt, question) | Amber banner with the message ("Permission needed!", "Question for you", "Needs attention") filling the top half, Clawd pointing below it, session counts. No usage meters: the alert owns the screen. |
+| working | a session is running (prompt submitted, tool used) | Clawd at a laptop, session counts, usage meters |
+| idle | sessions are open but none is working | Clawd at rest, session counts, usage meters |
+| sleep | no sessions open | Clawd asleep, usage meters |
 
-BlueZ doesn't take over the Ditoo's audio profile the way macOS does, so a
-direct RFCOMM connection tends to be more reliable there:
+Session counts are a coloured square plus a number per state, in a column on
+the right (up to 99). A session that has not reported for `stale_hours` (default
+12) is treated as dead; so is one whose Claude Code process has exited, when the
+hook could identify that process (checked at the next event of any session).
+The "waiting for your input" notification Claude Code sends about a minute
+after every stop is deliberately treated as idle, not waiting.
+
+An `error` screen (red Clawd with "!") exists for previews and `test`, but the
+hooks never produce it.
+
+### Usage meters
+
+Two meters, **5H** and **7D**: percentage, a bar coloured by level (green below
+50%, amber below 75%, orange below 90%, red above), and the time until reset
+(e.g. `45m`, `2h15`, `3d6h`). Reset times are rounded up, so the screen never
+promises a reset sooner than the real one.
+
+- The numbers come from one minimal request (`max_tokens=1`, Haiku) to the
+  Anthropic API, authenticated with your Claude Code login (read from
+  `~/.claude/.credentials.json` or the macOS Keychain; the token is only held in
+  memory). The rate-limit headers of the response carry the usage. It is a real
+  completion, so it has a **small cost per query**.
+- Results are cached (`usage_ttl`, default 5 min, minimum 1 min). Failed
+  attempts also respect the cache window. Data older than 2 hours is not shown.
+- **Some accounts return no 5-hour window data.** Then only the weekly meter
+  is shown, full width.
+- With no usage data at all, Clawd moves down and a status word is shown instead.
+- Turn it all off with `configure --no-usage`: the API is never called.
+
+### Animations
+
+`animation` controls movement: `all` (every state animates, the default),
+`attention` (only the waiting alert animates) or `off` (still frames).
+
+This repository ships **only a few static Clawd sprites** (what the image at
+the top shows), lightly animated by the renderer. Full Clawd animations are not
+distributed, because Clawd is Anthropic's copyrighted artwork and Clawdmeter,
+where the animation data lives, has no licence (see
+[Credits](#credits-and-licensing)). You can generate them locally from your own
+copy of Clawdmeter's firmware:
 
 ```bash
-./ditoo-clawdmeter configure --transport rfcomm --mac AA:BB:CC:DD:EE:FF --channel 1
+# splash_animations.h is firmware/src/splash_animations.h in a Clawdmeter checkout
+python3 tools/build_animations.py /path/to/splash_animations.h
 ```
 
-If channel 1 doesn't work, try 2 or 3; the exact channel can vary by
-firmware/pairing state.
+This writes `minitoo_clawdmeter/clawd_animations.json`, which git ignores, and
+the renderer uses it automatically when present. Do not commit or redistribute
+it. `python3 previews/make_previews.py` regenerates `previews/states.png` and,
+if the local file exists, a git-ignored `previews/local/` folder.
 
----
+## Commands
 
-## Claude Code hooks
+Run `./minitoo-clawdmeter COMMAND --help` for every flag.
 
-```bash
-./ditoo-clawdmeter install-hooks       # writes into ~/.claude/settings.json
-./ditoo-clawdmeter uninstall-hooks     # removes them, leaves other hooks alone
-```
-
-This wires `UserPromptSubmit`, `Notification`, `Stop`, `SessionStart`, and
-`SessionEnd`. **Start a new Claude Code session** after installing: hooks are
-read when a session starts, not reloaded into a session that's already
-running.
-
-`Stop` and `SessionStart` fetch your real usage percentage (via a minimal
-`/v1/messages` call, reading the `anthropic-ratelimit-unified-5h-utilization`
-response header) and show it as the usage ring. If the API is unreachable,
-it silently falls back to a plain idle mascot instead of erroring.
-
----
-
-## Buttons and lever (experimental, partial)
-
-Some of the Ditoo's physical controls report their state over Bluetooth,
-others don't (checked by direct observation):
-
-| Control | Reports over Bluetooth? |
+| Command | Purpose |
 |---|---|
-| Volume **+ / -** | yes, reports the new volume level |
-| **Brightness** button | yes, reports a view/state dump |
-| **Lever** (pull down) | yes, reliably |
-| **M** button | no, local only |
-| **Arrow** buttons | no, local only |
+| `list-devices` | List paired Bluetooth devices and highlight the MiniToo (macOS, via `system_profiler`) |
+| `configure` | Save settings to the config file |
+| `doctor` | Check config, helper, hooks, token and ping the device (`--no-ping` to skip it) |
+| `status` | Sessions, aggregate state, cached usage and last sent screen; no device access (`--json`) |
+| `install-hooks` / `uninstall-hooks` | Add or remove the Claude Code hooks |
+| `sync` | Send the current state if the screen is out of date (`--force` to send anyway) |
+| `watch-usage` | Refresh usage and sync every `--interval` seconds (default `usage_ttl`); `--once` for a single pass |
+| `preview STATE` | Render a scene to `.png` or `.gif` without a device |
+| `show STATE` | Send a manual scene to the device |
+| `test` | Cycle every state on the device, then restore the live one (`--no-restore`, `--delay`) |
+| `brightness 0-100` | Set brightness and save it (`--no-save` to only send it) |
+| `hook` | Reads a Claude Code hook event on stdin; used by the hooks, not by you |
 
-Listen for them:
+`STATE` is `working`, `waiting`, `idle`, `sleep` or `error`. Scene flags for
+`preview` and `show`: `--working N --waiting N --idle N`, `--attention TEXT`,
+`--session-pct`, `--session-reset MIN`, `--week-pct`, `--week-reset MIN`,
+`--live-usage`. Examples:
 
 ```bash
-python3 tools/listen_buttons.py <MAC>
+./minitoo-clawdmeter preview waiting --attention "Permission needed!" -o waiting.png
+./minitoo-clawdmeter preview working --working 2 --idle 1 \
+    --session-pct 61 --session-reset 45 --week-pct 40 --week-reset 1080 -o working.gif
+./minitoo-clawdmeter status
 ```
 
-Logs each readable event with a timestamp to the console and to
-`~/.config/ditoo-clawdmeter/buttons.log`. Currently logging only, not wired
-to any action.
+## Configuration
 
----
+Precedence: defaults < config file < `MINITOO_*` environment < command-line
+flags. The file is `~/.config/minitoo-clawdmeter/config.json` (sessions, the
+usage cache, locks and the log live in the same folder; move it all with
+`MINITOO_CONFIG_DIR`).
 
-## Command reference
-
-```
-list-devices                 list paired Bluetooth devices (find the Ditoo's MAC)
-configure [--transport --mac --channel --brightness]
-preview <state|gauge> [--percent N] [--state S] [-o out.png]
-show <state>                 push a status frame (working/waiting/idle/sleep/error/off)
-gauge <percent> [--state S]  push the usage ring
-brightness <0-100>
-test                         cycle through every state/gauge on the device
-hook [--default STATE]       reads a Claude Code hook event on stdin
-watch-usage [--interval N] [--once]
-install-hooks / uninstall-hooks
-```
-
-Config precedence: CLI flag, then environment variable
-(`DITOO_TRANSPORT`, `DITOO_MAC`, `DITOO_CHANNEL`, `DITOO_BRIGHTNESS`), then
-`~/.config/ditoo-clawdmeter/config.json`.
-
----
+| Key | Env | Default | Meaning |
+|---|---|---|---|
+| `transport` | `MINITOO_TRANSPORT` | `macos` | `macos` (native helper) or `rfcomm` (Linux, untested) |
+| `mac` | `MINITOO_MAC` | none | Bluetooth MAC of the MiniToo, e.g. `AA-BB-CC-DD-EE-FF` |
+| `channel` | `MINITOO_CHANNEL` | `1` | RFCOMM channel (1 on the MiniToo) |
+| `brightness` | `MINITOO_BRIGHTNESS` | none | 0-100; when set, sent only when it changes. Untested on hardware |
+| `animation` | `MINITOO_ANIMATION` | `all` | `all`, `attention` or `off` |
+| `usage` | `MINITOO_USAGE` | `true` | Show 5H/7D meters; `false` never calls the API |
+| `usage_ttl` | `MINITOO_USAGE_TTL` | `300` | Seconds a fetched usage value is reused (minimum 60) |
+| `stale_hours` | `MINITOO_STALE_HOURS` | `12` | Sessions silent this long are dropped |
 
 ## Troubleshooting
 
-**`tools/build_native.sh` fails with a compiler error.**
-Install Xcode Command Line Tools: `xcode-select --install`. Then re-run the
-build script.
+- **Start with `./minitoo-clawdmeter doctor`.** It reports a missing MAC,
+  helper, hooks, Pillow or token.
+- **`native helper ... missing`**: run `tools/build_native.sh`. Rebuild after
+  updating if `doctor` says the helper is older than its source.
+- **The screen does not update after `install-hooks`**: restart Claude Code
+  sessions. Check `./minitoo-clawdmeter status` to see whether sessions are
+  being recorded and when the last send happened or failed.
+- **Updates never happen and the log mentions Pillow**: the hooks use the Python
+  that ran `install-hooks`. Install Pillow for it, or re-run `install-hooks`
+  with the right interpreter.
+- **Sends fail or time out**: make sure the MiniToo is on and in range, and
+  that the Divoom app (or another tool) is not connected: it accepts only one
+  client. After a failed send a background process retries after pauses of
+  30 s, 2 min and 10 min (only one at a time; it stops as soon as a send
+  succeeds). Hook events also retry, but not the same scene within a minute.
+  Log: `~/.config/minitoo-clawdmeter/minitoo-clawdmeter.log`.
+- **No usage bars**: `doctor` shows whether an OAuth token was found. Without it,
+  or offline, the meters are simply empty. Some accounts only report the
+  weekly window.
+- **Force a refresh**: `./minitoo-clawdmeter sync --force`.
 
-**`list-devices` says "blueutil not found".**
-Install it with `brew install blueutil`, or skip the command and find the
-Ditoo's MAC manually in System Settings > Bluetooth (click the device, the
-address is shown in its details).
+## Limitations
 
-**A command times out or fails to connect.**
-This is almost always the Ditoo's audio profile being active. Pause any
-music or audio playing through it and try again. Commands already retry a
-few times on their own; if it still fails after that, wait a couple of
-seconds and re-run.
-
-**Hooks are installed but nothing happens in Claude Code.**
-Make sure you started a **new** Claude Code session after running
-`install-hooks`; hooks already running in an open session won't pick up the
-change. Also confirm music isn't playing through the Ditoo (see above).
-
-**The mascot looks like a blank blob or is missing legs.**
-This only happens with custom/manual resizes below the tested minimum size.
-The shipped renders (`render.py`) are already tuned to avoid this; if you're
-modifying `_mini_clawd`'s target size, keep it at 14px or larger.
-
-**`ModuleNotFoundError: No module named 'PIL'` when a hook fires.**
-`install-hooks` pins the exact Python interpreter it was run with into the
-hook command, so this shouldn't happen if you ran it with the same Python
-you used for `pip3 install -r requirements.txt`. If you've since deleted or
-moved that Python (for example, a virtualenv you later removed), re-run
-`install-hooks` with a Python that has Pillow installed.
-
----
+- About 4 s per update; not a real-time display.
+- One Bluetooth client at a time; the Divoom app cannot connect during a send.
+- Tested only on macOS with a MiniToo on firmware 2.4.0.
+- **Not tested**: the Linux `rfcomm` transport (covered only by unit tests with
+  a fake socket), the `brightness` command on real hardware, and the MiniToo's
+  buttons (`tools/listen_buttons.py` is an experiment for mapping them).
+- Usage depends on an undocumented behaviour (rate-limit headers on API
+  responses) and on what your account type reports; it can stop working.
+- The device protocol is documented in the header of
+  `minitoo_clawdmeter/protocol.py`. Some opcodes lock up the MiniToo until it
+  is power-cycled by hand; the code refuses to send them.
 
 ## Tests
 
 ```bash
-python3 tests/test_protocol.py
+python3 -m unittest discover -s tests
+python3 tests/test_render.py
 ```
 
----
+They do not need a device.
 
-## Limitations
+## Credits and licensing
 
-- 16x16 is small: only 1 to 3 digit numbers read clearly, no room for a
-  multi-metric dashboard. The design intentionally shows one clear signal.
-- Active audio playback on the Ditoo can block or delay the Bluetooth
-  connection; pause music before use.
-- Mascot renders below 14px can lose eye/leg detail under nearest-neighbour
-  downscaling; see `_mini_clawd` in `render.py`.
-- Don't use the `/dev/cu.Ditoo-audio-*` serial port. It's audio-only and
-  never reaches the display.
+The code is MIT licensed (see `LICENSE`). This is an unofficial community
+project, unrelated to Anthropic and Divoom; "Claude", "Clawd", "Divoom" and
+"MiniToo" belong to their owners.
 
-## Credits
-
-Inspired by [Clawdmeter](https://github.com/HermannBjorgvin/Clawdmeter).
+- **[ismkdc/ditoo-clawdmeter](https://github.com/ismkdc/ditoo-clawdmeter)**
+  (MIT): this project is a fork of it, ported from the Ditoo to the MiniToo.
+- **[hass-divoom](https://github.com/d03n3rfr1tz3/hass-divoom)** by Dirk
+  Sarodnick (MIT): parts of the protocol code derive from it (see `LICENSE`).
+- **[Clawdmeter](https://github.com/HermannBjorgvin/Clawdmeter)** by Hermann
+  Bjorgvin: the inspiration, and the source of the Clawd art. **Clawdmeter has
+  no licence**, and its README states that Clawd is a copyrighted asset of
+  Anthropic. For that reason this repository does not distribute Clawd
+  animations; the few static sprites included were inherited from the original
+  ditoo-clawdmeter project and come from that art. If you are the rights
+  holder and want them removed, open an issue. Local animation generation
+  (`tools/build_animations.py`) only reads a copy you already have.
+- **[alvinunreal/divoom-minitoo-osx](https://github.com/alvinunreal/divoom-minitoo-osx)**
+  and **[bugzmanov/divoom-minitoo](https://github.com/bugzmanov/divoom-minitoo)**:
+  published reverse engineering of the MiniToo protocol. Only the facts about
+  the protocol were used, not their code; the implementation here was written
+  and verified independently on real hardware.

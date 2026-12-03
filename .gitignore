@@ -4,8 +4,13 @@ __pycache__/
 build/
 dist/
 preview*.png
+preview*.gif
 test.png
 .venv/
 .DS_Store
-ditoo_clawdmeter/bin/
-tools/ditoo_send
+# native helper build output (tools/build_native.sh)
+minitoo_clawdmeter/bin/
+tools/minitoo_send
+# local-only Clawd animation data (tools/build_animations.py) and its previews
+minitoo_clawdmeter/clawd_animations.json
+previews/local/

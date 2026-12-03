@@ -1,0 +1,155 @@
+"""Configuration resolution: defaults < config file < MINITOO_* env < CLI flags.
+
+The config file lives at ~/.config/minitoo-clawdmeter/config.json (the whole
+directory, sessions and caches included, can be moved with MINITOO_CONFIG_DIR)
+and looks like:
+
+    {
+      "transport": "macos",
+      "mac": "AA-BB-CC-DD-EE-FF",
+      "channel": 1,
+      "brightness": null,
+      "animation": "all",
+      "usage": true,
+      "usage_ttl": 300,
+      "stale_hours": 12
+    }
+
+"transport" is "macos" (native Swift/IOBluetooth helper) or "rfcomm" (Linux
+BlueZ socket). Both open RFCOMM "channel" directly (1 on the MiniToo).
+"brightness" (0-100), when set, is sent to the device only when it changes.
+"animation" is "all" (animate every state), "attention" (animate only when a
+session is waiting for you) or "off" (still frames).
+"usage" toggles the 5 h / 7 day usage bars; "usage_ttl" is how long a fetched
+value is reused (seconds, at least 60). Sessions not updated for
+"stale_hours" are dead.
+
+This module is imported by the hook fast path: keep it stdlib-only and cheap.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+ANIMATIONS = ("all", "attention", "off")
+TRANSPORTS = ("macos", "rfcomm")
+
+DEFAULTS: dict = {
+    "transport": "macos",
+    "mac": None,
+    "channel": 1,
+    "brightness": None,
+    "animation": "all",
+    "usage": True,
+    "usage_ttl": 300,
+    "stale_hours": 12,
+}
+
+_ENV = {key: "MINITOO_" + key.upper() for key in DEFAULTS}
+
+_FALSE = {"0", "false", "no", "off", ""}
+
+# Runtime file shared by usage.py (writer) and the hook (reads its mtime only).
+USAGE_CACHE = "usage_cache.json"
+
+# Each usage refresh is a real (tiny) API call; never more often than this.
+MIN_USAGE_TTL = 60
+
+
+# ---------------------------------------------------------------------------
+# paths (everything we write lives under config_dir())
+# ---------------------------------------------------------------------------
+def config_dir() -> str:
+    return os.environ.get("MINITOO_CONFIG_DIR") or os.path.expanduser("~/.config/minitoo-clawdmeter")
+
+
+def config_path() -> str:
+    return os.path.join(config_dir(), "config.json")
+
+
+def sessions_dir() -> str:
+    return os.path.join(config_dir(), "sessions")
+
+
+def data_path(name: str) -> str:
+    """Path of a runtime file (lock, cache, log...) inside the config dir."""
+    return os.path.join(config_dir(), name)
+
+
+# ---------------------------------------------------------------------------
+# load / save
+# ---------------------------------------------------------------------------
+def _read_file() -> dict:
+    try:
+        with open(config_path()) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE
+    return bool(value)
+
+
+def _normalize(cfg: dict) -> dict:
+    for key, kind in (("channel", int), ("brightness", int), ("usage_ttl", float), ("stale_hours", float)):
+        if cfg.get(key) is not None:
+            try:
+                cfg[key] = kind(cfg[key])
+            except (TypeError, ValueError):
+                cfg[key] = DEFAULTS[key]
+    if cfg.get("brightness") is not None:
+        cfg["brightness"] = max(0, min(100, cfg["brightness"]))
+    if cfg.get("usage_ttl") is None or cfg["usage_ttl"] < 0:
+        cfg["usage_ttl"] = float(DEFAULTS["usage_ttl"])
+    cfg["usage_ttl"] = max(float(MIN_USAGE_TTL), cfg["usage_ttl"])
+    if cfg.get("stale_hours") is None or cfg["stale_hours"] <= 0:
+        cfg["stale_hours"] = float(DEFAULTS["stale_hours"])
+    animation = str(cfg.get("animation") or DEFAULTS["animation"]).strip().lower()
+    cfg["animation"] = animation if animation in ANIMATIONS else DEFAULTS["animation"]
+    cfg["usage"] = _as_bool(cfg.get("usage", True))
+    if isinstance(cfg.get("mac"), str):
+        cfg["mac"] = cfg["mac"].strip() or None
+    return cfg
+
+
+def load(overrides: dict | None = None) -> dict:
+    """Resolve the effective config. `overrides` are CLI flags; None = not given."""
+    cfg = dict(DEFAULTS)
+    cfg.update({k: v for k, v in _read_file().items() if v is not None})
+    for key, env in _ENV.items():
+        value = os.environ.get(env)
+        if value is not None and value != "":
+            cfg[key] = value
+    for key, value in (overrides or {}).items():
+        if value is not None:
+            cfg[key] = value
+    return _normalize(cfg)
+
+
+def file_exists() -> bool:
+    return os.path.exists(config_path())
+
+
+def save(**kwargs) -> dict:
+    """Merge non-None kwargs into the config file (atomically) and return it."""
+    cfg = dict(DEFAULTS)
+    cfg.update(_read_file())
+    for key, value in kwargs.items():
+        if value is not None:
+            cfg[key] = value
+    cfg = _normalize(cfg)
+    for key in ("usage_ttl", "stale_hours"):  # keep "300" rather than "300.0"
+        if float(cfg[key]).is_integer():
+            cfg[key] = int(cfg[key])
+    os.makedirs(config_dir(), exist_ok=True)
+    tmp = "%s.%d.tmp" % (config_path(), os.getpid())
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, config_path())
+    return cfg

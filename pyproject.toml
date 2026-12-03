@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ditoo-clawdmeter"
+name = "minitoo-clawdmeter"
 version = "0.1.0"
-description = "Claude Code status & usage on a Divoom Ditoo (16x16 pixel display)"
+description = "Claude Code sessions & usage on a Divoom MiniToo (160x128 display)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ditoo-clawdmeter = "ditoo_clawdmeter.cli:main"
+minitoo-clawdmeter = "minitoo_clawdmeter.cli:main"
 
 [tool.setuptools]
-packages = ["ditoo_clawdmeter"]
+packages = ["minitoo_clawdmeter"]

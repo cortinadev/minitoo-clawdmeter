@@ -1,0 +1,371 @@
+"""CLI commands with a fake device (no Bluetooth, no network, temp config dir)."""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from minitoo_clawdmeter import cli, config, state, sync, usage  # noqa: E402
+from minitoo_clawdmeter.transport import TransportError  # noqa: E402
+
+
+class FakeDevice:
+    def __init__(self, log, fail=False, volume=9):
+        self.log, self.fail, self.volume = log, fail, volume
+
+    def __enter__(self):
+        if self.fail:
+            raise TransportError("could not open RFCOMM channel 1 (after 3 attempts)")
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def show_frames(self, frames, frame_ms=500):
+        self.log.append(("frames", len(frames), frame_ms))
+        return {"payload_bytes": 4321, "packets": 4, "elapsed_s": 2.0}
+
+    def set_brightness(self, value):
+        self.log.append(("brightness", value))
+
+    def get_volume(self):
+        self.log.append(("volume",))
+        return self.volume
+
+
+class CliCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="minitoo-cli-")
+        self._saved_env = {k: v for k, v in os.environ.items() if k.startswith("MINITOO_")}
+        for key in self._saved_env:
+            del os.environ[key]
+        os.environ["MINITOO_CONFIG_DIR"] = os.path.join(self.tmp, "cfg")
+        os.environ["MINITOO_CLAUDE_SETTINGS"] = os.path.join(self.tmp, "settings.json")
+        os.environ["MINITOO_USAGE"] = "0"
+        self.device_log = []
+        self.device_fail = False
+        self.rendered = []
+        self.spawned = []
+        patches = [
+            mock.patch.object(sync, "open_device", lambda cfg: FakeDevice(self.device_log, self.device_fail)),
+            mock.patch.object(sync, "render_frames", self.fake_render),
+            # no detached processes from tests
+            mock.patch.object(sync, "spawn_sync", lambda: self.spawned.append("sync")),
+            mock.patch.object(sync, "spawn_retrier", lambda: self.spawned.append("retrier") or True),
+            mock.patch.object(state, "owner_pid_finder", lambda: 0),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        for key in [k for k in os.environ if k.startswith("MINITOO_")]:
+            del os.environ[key]
+        os.environ.update(self._saved_env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def fake_render(self, scene):
+        self.rendered.append(json.loads(json.dumps(scene)))
+        return ["f1", "f2", "f3"], 300
+
+    def run_cli(self, *argv, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with mock.patch.object(sys, "stdin", stdin or io.StringIO("")):
+                try:
+                    cli.main(list(argv))
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+                    if isinstance(exc.code, str):
+                        err.write(exc.code)
+        return code, out.getvalue(), err.getvalue()
+
+    def configure_device(self):
+        os.environ["MINITOO_MAC"] = "00-00-00-00-00-00"
+
+    def event(self, sid, name, **extra):
+        state.apply_event(dict({"session_id": sid, "hook_event_name": name, "cwd": "/w/" + sid}, **extra))
+
+
+class ParserTest(CliCase):
+    def test_commands(self):
+        parser = cli.build_parser()
+        choices = parser._subparsers._group_actions[0].choices  # noqa: SLF001
+        expected = {"configure", "list-devices", "preview", "show", "brightness", "test", "hook", "sync",
+                    "status", "doctor", "watch-usage", "install-hooks", "uninstall-hooks"}
+        self.assertEqual(set(choices), expected)
+        self.assertNotIn("gauge", choices)
+
+    def test_states_match_render(self):
+        from minitoo_clawdmeter import render
+        self.assertEqual(list(cli.STATES), list(render.STATES))
+
+
+class ConfigureTest(CliCase):
+    def test_configure_saves_everything(self):
+        code, out, _ = self.run_cli("configure", "--mac", "aa:bb:cc:dd:ee:ff", "--animation", "attention",
+                                    "--no-usage", "--usage-ttl", "120", "--stale-hours", "6", "--brightness", "30")
+        self.assertEqual(code, 0)
+        with open(config.config_path()) as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["mac"], "AA-BB-CC-DD-EE-FF")
+        self.assertEqual(saved["animation"], "attention")
+        self.assertIs(saved["usage"], False)
+        self.assertEqual(saved["usage_ttl"], 120)
+        self.assertEqual(saved["stale_hours"], 6)
+        self.assertEqual(saved["brightness"], 30)
+        # partial update keeps the rest
+        self.run_cli("configure", "--animation", "off")
+        with open(config.config_path()) as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["animation"], "off")
+        self.assertEqual(saved["mac"], "AA-BB-CC-DD-EE-FF")
+
+    def test_flag_beats_env_beats_file(self):
+        self.run_cli("configure", "--animation", "off")
+        os.environ["MINITOO_ANIMATION"] = "attention"
+        args = cli.build_parser().parse_args(["sync", "--animation", "all"])
+        self.assertEqual(cli._load_cfg(args)["animation"], "all")  # noqa: SLF001
+        args = cli.build_parser().parse_args(["sync"])
+        self.assertEqual(cli._load_cfg(args)["animation"], "attention")  # noqa: SLF001
+
+
+class SceneOptionsTest(CliCase):
+    def capture_preview(self, *argv):
+        captured = {}
+        fake = types.SimpleNamespace(
+            save_preview=lambda scene, path, scale=4: captured.update(scene=scene, path=path, scale=scale),
+            payload_size=lambda scene: 999,
+        )
+        with mock.patch.dict(sys.modules, {"minitoo_clawdmeter.render": fake}), \
+                mock.patch("minitoo_clawdmeter.render", fake, create=True):
+            code, out, err = self.run_cli("preview", *argv)
+        self.assertEqual(code, 0, err)
+        return captured, out
+
+    def test_defaults_per_state(self):
+        captured, out = self.capture_preview("waiting")
+        self.assertEqual(captured["scene"], {
+            "state": "waiting", "counts": {"working": 0, "waiting": 1, "idle": 0},
+            "attention": "Permission needed!", "usage": None, "animation": "all"})
+        self.assertEqual(captured["path"], "preview-waiting.png")
+        self.assertIn("999 bytes", out)
+        captured, _ = self.capture_preview("sleep")
+        self.assertEqual(captured["scene"]["counts"], {"working": 0, "waiting": 0, "idle": 0})
+        self.assertIsNone(captured["scene"]["attention"])
+
+    def test_all_options(self):
+        out_path = os.path.join(self.tmp, "x.gif")
+        captured, _ = self.capture_preview(
+            "working", "--working", "3", "--waiting", "1", "--idle", "2", "--session-pct", "41.6",
+            "--session-reset", "131", "--week-pct", "10", "--week-reset", "3000", "--animation", "off",
+            "--scale", "2", "-o", out_path, "--attention", "ignored unless waiting")
+        self.assertEqual(captured["scene"], {
+            "state": "working", "counts": {"working": 3, "waiting": 1, "idle": 2}, "attention": None,
+            "usage": {"session_pct": 42, "session_reset_min": 135, "week_pct": 10, "week_reset_min": 3240},
+            "animation": "off"})
+        self.assertEqual((captured["path"], captured["scale"]), (out_path, 2))
+
+    def test_bad_values_rejected(self):
+        code, _, err = self.run_cli("preview", "dancing")
+        self.assertEqual(code, 2)
+        code, _, err = self.run_cli("preview", "idle", "--session-pct", "140")
+        self.assertEqual(code, 2)
+
+    def test_real_preview_png_and_gif(self):
+        """Integration with the real renderer (Pillow, no device)."""
+        for name in ("p.png", "p.gif"):
+            path = os.path.join(self.tmp, name)
+            with mock.patch.object(sync, "render_frames", sync.render_frames):
+                code, out, err = self.run_cli("preview", "waiting", "--session-pct", "50", "-o", path)
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.getsize(path) > 0)
+
+
+class DeviceCommandsTest(CliCase):
+    def test_show_requires_mac(self):
+        code, _, err = self.run_cli("show", "idle")
+        self.assertEqual(code, 1)
+        self.assertIn("configure --mac", err)
+
+    def test_show_records_what_is_on_screen(self):
+        self.configure_device()
+        code, out, err = self.run_cli("show", "error", "--session-pct", "99")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Showed error", out)
+        self.assertEqual(self.device_log, [("frames", 3, 300)])
+        st = sync.read_sync_state()
+        self.assertEqual(st["scene"]["state"], "error")
+        # the next real sync sees the screen is not the live state and repaints
+        self.assertEqual(sync.needs_sync(config.load()), "state")
+
+    def test_transport_error_is_one_clean_line(self):
+        self.configure_device()
+        self.device_fail = True
+        for argv in (("show", "idle"), ("brightness", "20"), ("test", "--delay", "0")):
+            code, out, err = self.run_cli(*argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn("error:", err)
+            self.assertIn("could not open RFCOMM", err)
+            self.assertNotIn("Traceback", err + out)
+
+    def test_test_progress_line_is_closed_before_the_error(self):
+        """F8: the progress line must end before "error: ..." is printed (same terminal)."""
+        self.configure_device()
+        self.device_fail = True
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit):
+                cli.main(["test", "--delay", "0"])
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(lines[0], "  working ... failed")
+        self.assertTrue(lines[1].startswith("error: test failed:"), lines)
+
+    def test_brightness_saves_and_records(self):
+        self.configure_device()
+        code, out, _ = self.run_cli("brightness", "150")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.device_log, [("brightness", 100)])
+        self.assertEqual(config.load()["brightness"], 100)
+        self.assertEqual(sync.read_sync_state()["brightness"], 100)
+        self.run_cli("brightness", "10", "--no-save")
+        self.assertEqual(config.load()["brightness"], 100)
+
+    def test_test_cycles_all_states_then_restores(self):
+        self.configure_device()
+        self.event("a", "UserPromptSubmit")
+        code, out, err = self.run_cli("test", "--delay", "0")
+        self.assertEqual(code, 0, err)
+        states = [s["state"] for s in self.rendered]
+        self.assertEqual(states, ["working", "waiting", "idle", "sleep", "error", "working"])
+        self.assertEqual(sync.read_sync_state()["scene"]["state"], "working")  # live state restored
+
+    def test_sync_command(self):
+        self.configure_device()
+        self.event("a", "Stop")
+        code, out, _ = self.run_cli("sync")
+        self.assertEqual(code, 0)
+        self.assertIn("Sent idle", out)
+        code, out, _ = self.run_cli("sync")
+        self.assertIn("already up to date", out)
+        code, out, _ = self.run_cli("sync", "--force")
+        self.assertIn("Sent idle", out)
+        self.device_fail = True
+        self.event("a", "UserPromptSubmit")
+        code, out, err = self.run_cli("sync")
+        self.assertEqual(code, 1)
+        self.assertIn("sync failed", err)
+        self.assertIn("will retry in the background", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.spawned, ["retrier"])
+        # the retrier itself (schedule shortened): the device is back
+        self.device_fail = False
+        with mock.patch.object(sync, "RETRY_SCHEDULE_S", (0,)):
+            code, out, err = self.run_cli("sync", "--retry")
+        self.assertEqual(code, 0, err)
+        self.assertIn("retry: sent", out)
+        self.assertEqual(sync.read_sync_state()["scene"]["state"], "working")
+
+    def test_doctor(self):
+        code, out, _ = self.run_cli("doctor", "--no-ping")
+        self.assertEqual(code, 1)  # no MAC is a failure
+        self.assertIn("device MAC", out)
+        self.configure_device()
+        code, out, _ = self.run_cli("doctor")
+        self.assertIn("volume=9", out)
+        self.assertIn(("volume",), self.device_log)
+        self.device_fail = True
+        code, out, _ = self.run_cli("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("could not open RFCOMM", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_watch_usage_once(self):
+        self.configure_device()
+        os.environ["MINITOO_USAGE"] = "1"
+        reset = str(int(time.time() + 3600 * 30))
+        headers = {"anthropic-ratelimit-unified-7d-utilization": "0.25",
+                   "anthropic-ratelimit-unified-7d-reset": reset}
+        with mock.patch.object(usage, "fetch_headers", return_value=headers):
+            code, out, err = self.run_cli("watch-usage", "--once")
+        self.assertEqual(code, 0, err)
+        self.assertIn("7d: 25%", out)
+        self.assertIn("sent", out)
+
+
+class HookAndStatusTest(CliCase):
+    def test_hook_via_main_is_silent(self):
+        payload = io.StringIO(json.dumps({"session_id": "z", "hook_event_name": "UserPromptSubmit"}))
+        code, out, err = self.run_cli("hook", stdin=payload)
+        self.assertEqual((code, out, err), (0, "", ""))
+        self.assertEqual(state.read_json(state.session_path("z"))["state"], "working")
+
+    def test_status_reports_without_touching_anything(self):
+        now = time.time()
+        state.apply_event({"session_id": "old-session", "hook_event_name": "UserPromptSubmit"}, now=now - 20 * 3600)
+        self.event("abcdef123456", "Notification", notification_type="permission_prompt")
+        code, out, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("Aggregate: waiting", out)
+        self.assertIn('"Permission needed!"', out)
+        self.assertIn("STALE", out)
+        self.assertIn("nothing sent yet", out)
+        self.assertIn("Hooks    : missing", out)
+        self.assertTrue(os.path.exists(state.session_path("old-session")))  # status does not clean
+        self.assertEqual(self.device_log, [])
+        code, out, _ = self.run_cli("status", "--json")
+        data = json.loads(out)
+        self.assertEqual(data["aggregate"]["state"], "waiting")
+
+    def test_status_shows_signature_and_usage_cache(self):
+        self.configure_device()
+        os.environ["MINITOO_USAGE"] = "1"
+        headers = {"anthropic-ratelimit-unified-5h-utilization": "0.5",
+                   "anthropic-ratelimit-unified-5h-reset": str(int(time.time() + 7200))}
+        self.event("a", "Stop")
+        with mock.patch.object(usage, "fetch_headers", return_value=headers):
+            self.run_cli("sync")
+        code, out, _ = self.run_cli("status")
+        self.assertIn("5h: 50%", out)
+        self.assertIn("signature: {", out)
+        self.assertIn("screen matches the current state", out)
+
+
+class ListDevicesTest(CliCase):
+    SAMPLE = {"SPBluetoothDataType": [{
+        "controller_properties": {"controller_address": "00:11:22:33:44:55"},
+        "device_connected": [
+            {"Some Mouse": {"device_address": "D5:F2:96:A5:80:DD"}},
+            {"Divoom MiniToo-Audio": {"device_address": "AA:BB:CC:DD:EE:FF", "device_rssi": -46}},
+        ],
+        "device_not_connected": [{"Headphones": {"device_address": "48:E1:5C:E9:7B:46"}}],
+    }]}
+
+    def test_parse(self):
+        devices = cli.parse_bluetooth(self.SAMPLE)
+        self.assertIn(("Divoom MiniToo-Audio", "AA-BB-CC-DD-EE-FF", True), devices)
+        self.assertIn(("Headphones", "48-E1-5C-E9-7B-46", False), devices)
+        self.assertEqual(cli.parse_bluetooth({}), [])
+
+    def test_output_marks_minitoo(self):
+        with mock.patch.object(cli, "_bluetooth_devices", return_value=cli.parse_bluetooth(self.SAMPLE)):
+            code, out, _ = self.run_cli("list-devices")
+        lines = out.splitlines()
+        self.assertIn("MiniToo", lines[1])
+        self.assertIn("<-- MiniToo", lines[1])
+        self.assertIn("configure --mac AA-BB-CC-DD-EE-FF", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

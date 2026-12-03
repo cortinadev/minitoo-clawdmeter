@@ -1,6 +1,7 @@
 #!/bin/bash
-# Compiles the macOS native Bluetooth sender and installs it into the package.
+# Compiles the macOS native Bluetooth helper and installs it into the package.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swiftc -O -framework IOBluetooth -o ditoo_clawdmeter/bin/ditoo_send tools/ditoo_send.swift
-echo "built ditoo_clawdmeter/bin/ditoo_send"
+mkdir -p minitoo_clawdmeter/bin
+swiftc -O -framework IOBluetooth -o minitoo_clawdmeter/bin/minitoo_send tools/minitoo_send.swift
+echo "built minitoo_clawdmeter/bin/minitoo_send"
