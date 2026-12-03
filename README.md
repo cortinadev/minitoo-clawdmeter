@@ -208,12 +208,12 @@ after every stop is deliberately treated as idle, not waiting.
 ![Working: Clawd typing, 7D and FABLE meters sharing one reset line](previews/working-7d-fable.gif)
 ![Waiting: amber banner with the message, Clawd below, session counts](previews/waiting-attention.gif)
 ![Sleep: Clawd asleep with 7D and FABLE meters](previews/sleep.gif)
-![Idle with two meters that reset at different times (5H and 7D), each with its own countdown](previews/idle-5h-7d.gif)
+![Idle: Clawd waiting, 7D and FABLE meters sharing one reset line](previews/idle-7d-fable.gif)
 
-*Enlarged 3x, with example values and the optional Clawd animations (see [Animations](#animations)). Working and sleep show 7D plus a per-model
-meter (FABLE) resetting together, hence the single `RESETS IN ...` line; the
-last one shows 5H and 7D with a countdown each. The waiting screen has no
-meters.*
+*Enlarged 3x, with example values and the optional Clawd animations (see [Animations](#animations)). Working, sleep and
+idle show 7D plus a per-model meter (FABLE) resetting together, hence the
+single `RESETS IN ...` line; meters that reset at different times each get
+their own countdown. The waiting screen has no meters.*
 
 An `error` screen (red Clawd with "!") exists for previews and `test`, but the
 hooks never produce it.
