@@ -169,19 +169,35 @@ class SceneOptionsTest(CliCase):
         out_path = os.path.join(self.tmp, "x.gif")
         captured, _ = self.capture_preview(
             "working", "--working", "3", "--waiting", "1", "--idle", "2", "--session-pct", "41.6",
-            "--session-reset", "131", "--week-pct", "10", "--week-reset", "3000", "--animation", "off",
+            "--session-reset", "131", "--week-pct", "10", "--week-reset", "3000", "--meter", "fable:51.3:3081",
+            "--meter", "Opus:7", "--animation", "off",
             "--scale", "2", "-o", out_path, "--attention", "ignored unless waiting")
         self.assertEqual(captured["scene"], {
             "state": "working", "counts": {"working": 3, "waiting": 1, "idle": 2}, "attention": None,
-            "usage": {"session_pct": 42, "session_reset_min": 135, "week_pct": 10, "week_reset_min": 3240},
+            # 5H and FABLE are painted; 7D and OPUS are not, so they carry no countdown
+            "usage": [{"label": "5H", "pct": 42, "reset_min": 135}, {"label": "7D", "pct": 10, "reset_min": None},
+                      {"label": "FABLE", "pct": 51, "reset_min": 3240}, {"label": "OPUS", "pct": 7, "reset_min": None}],
             "animation": "off"})
         self.assertEqual((captured["path"], captured["scale"]), (out_path, 2))
+
+    def test_flags_refine_live_usage(self):
+        live = [{"label": "7D", "pct": 43.8, "reset_min": 3081}, {"label": "FABLE", "pct": 51.3, "reset_min": 3081}]
+        with mock.patch.object(usage, "get_usage", return_value=live):
+            captured, _ = self.capture_preview("idle", "--live-usage", "--meter", "FABLE:95",
+                                               "--week-reset", "30", "--session-reset", "20")
+        # FABLE's pct replaced (its reset kept), 7D's reset replaced; a reset alone adds no 5H meter
+        self.assertEqual(captured["scene"]["usage"], [{"label": "7D", "pct": 44, "reset_min": 30},
+                                                      {"label": "FABLE", "pct": 95, "reset_min": 3240}])
+        self.assertEqual(live[1]["pct"], 51.3)  # the live data itself is untouched
 
     def test_bad_values_rejected(self):
         code, _, err = self.run_cli("preview", "dancing")
         self.assertEqual(code, 2)
         code, _, err = self.run_cli("preview", "idle", "--session-pct", "140")
         self.assertEqual(code, 2)
+        for bad in ("FABLE", "FABLE:", ":50", "FABLE:lots", "FABLE:101", "FABLE:50:-1", "FABLE:50:soon", "A:1:2:3"):
+            code, _, err = self.run_cli("preview", "idle", "--meter", bad)
+            self.assertEqual(code, 2, bad)
 
     def test_real_preview_png_and_gif(self):
         """Integration with the real renderer (Pillow, no device)."""
@@ -294,14 +310,31 @@ class DeviceCommandsTest(CliCase):
     def test_watch_usage_once(self):
         self.configure_device()
         os.environ["MINITOO_USAGE"] = "1"
-        reset = str(int(time.time() + 3600 * 30))
-        headers = {"anthropic-ratelimit-unified-7d-utilization": "0.25",
-                   "anthropic-ratelimit-unified-7d-reset": reset}
-        with mock.patch.object(usage, "fetch_headers", return_value=headers):
+        reset = time.time() + 3600 * 30
+        data = {"five_hour": None, "limits": [
+            {"kind": "weekly_all", "percent": 25, "resets_at": reset, "scope": None},
+            {"kind": "weekly_scoped", "percent": 61, "resets_at": reset,
+             "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}}]}
+        with mock.patch.object(usage, "fetch_usage_json", return_value=data), \
+                mock.patch.object(usage, "fetch_headers", side_effect=AssertionError("no fallback")):
             code, out, err = self.run_cli("watch-usage", "--once")
         self.assertEqual(code, 0, err)
-        self.assertIn("7d: 25%", out)
+        self.assertIn("7D: 25% (resets in 1d6h), FABLE: 61% (resets in 1d6h)", out)
         self.assertIn("sent", out)
+        self.assertEqual([m["label"] for m in self.rendered[-1]["usage"]], ["7D", "FABLE"])
+
+    def test_doctor_reports_usage_cache(self):
+        os.environ["MINITOO_USAGE"] = "1"
+        with mock.patch.object(usage, "get_token", return_value=None):
+            code, out, _ = self.run_cli("doctor", "--no-ping")
+            self.assertIn("usage: empty", out)
+            usage.get_usage(fetch=lambda: ([{"label": "FABLE", "pct": 52, "reset_at": None}], "usage endpoint"))
+            code, out, _ = self.run_cli("doctor", "--no-ping")
+            self.assertIn("usage: FABLE: 52% (fetched 0s ago via usage endpoint)", out)
+            os.unlink(usage.cache_path())
+            usage.get_usage()  # no token: an error and no data
+            code, out, _ = self.run_cli("doctor", "--no-ping")
+        self.assertIn("[WARN] usage data: no Claude Code OAuth token found", out)
 
 
 class HookAndStatusTest(CliCase):
@@ -334,10 +367,13 @@ class HookAndStatusTest(CliCase):
         headers = {"anthropic-ratelimit-unified-5h-utilization": "0.5",
                    "anthropic-ratelimit-unified-5h-reset": str(int(time.time() + 7200))}
         self.event("a", "Stop")
-        with mock.patch.object(usage, "fetch_headers", return_value=headers):
+        # the endpoint answers without data: the rate-limit headers fill in
+        with mock.patch.object(usage, "fetch_usage_json", return_value={"five_hour": None}), \
+                mock.patch.object(usage, "fetch_headers", return_value=headers):
             self.run_cli("sync")
         code, out, _ = self.run_cli("status")
-        self.assertIn("5h: 50%", out)
+        self.assertIn("5H: 50% (resets in 2h", out)
+        self.assertIn("via rate-limit headers (usage endpoint returned no usage data)", out)
         self.assertIn("signature: {", out)
         self.assertIn("screen matches the current state", out)
 

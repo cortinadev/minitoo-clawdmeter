@@ -13,13 +13,29 @@ import math
 import os
 import sys
 import tempfile
+from unittest import mock
 
 from PIL import Image
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from minitoo_clawdmeter import animations, protocol, render  # noqa: E402
+from minitoo_clawdmeter import animations, font, protocol, render, sync  # noqa: E402
 
-USAGE = {"session_pct": 42, "session_reset_min": 130, "week_pct": 18, "week_reset_min": 4560}
+
+def meters(*items):
+    """("7D", 44, 3240), ... -> the scene's usage list."""
+    return [{"label": label, "pct": pct, "reset_min": reset} for label, pct, reset in items]
+
+
+def together(usage):
+    """``usage`` with every meter marked as resetting together, as
+    sync.quantize_usage marks the painted pair (render only obeys the mark)."""
+    return [dict(m, shared_reset=True) for m in usage]
+
+
+# Weekly + per-model meter resetting together (one shared countdown), and two
+# windows with their own countdowns.
+USAGE = together(meters(("7D", 44, 3240), ("FABLE", 52, 3240)))
+USAGE_OWN_RESETS = meters(("5H", 42, 130), ("7D", 18, 4560))
 
 
 @contextlib.contextmanager
@@ -43,9 +59,12 @@ def modes():
 def sample_scenes():
     attention = ["Permission needed!", "Waiting for you!", "Question for you", "Needs attention",
                  "MCP request!", None, "", "x" * 20]
-    usages = [USAGE, None, {"session_pct": 100, "session_reset_min": 300, "week_pct": 100, "week_reset_min": 10080},
-              {"session_pct": None, "week_pct": 54, "week_reset_min": 2880},
-              {"session_pct": 7, "session_reset_min": None, "week_pct": None}]
+    usages = [USAGE, USAGE_OWN_RESETS, None,
+              meters(("5H", 100, 300), ("7D", 100, 10080)),
+              together(meters(("7D", 100, 10080), ("FABLE", 100, 10080))),
+              meters(("7D", 54, 2880)),
+              meters(("FABLE", 7, None)),
+              meters(("5H", 91, 25), ("7D", 44, 3240), ("FABLE", 52, 3240))]
     counts = [{"working": 1, "waiting": 0, "idle": 0}, {"working": 3, "waiting": 2, "idle": 12}, None]
     for state in render.STATES:
         for usage in usages:
@@ -91,9 +110,10 @@ def test_none_and_missing_values():
         {"state": "working", "counts": None, "attention": None, "usage": None, "animation": None},
         {"state": "waiting", "counts": {}, "attention": None, "usage": {}},
         {"state": "idle", "counts": {"working": None, "waiting": None, "idle": None},
-         "usage": {"session_pct": None, "session_reset_min": None, "week_pct": None, "week_reset_min": None}},
-        {"state": "sleep", "usage": {"session_pct": 12.6}},
-        {"state": "error", "usage": {"week_reset_min": 90}},
+         "usage": meters(("5H", None, None), ("7D", None, None))},
+        {"state": "sleep", "usage": [{"label": "7D", "pct": 12.6}]},
+        {"state": "error", "usage": [{"label": "7D", "reset_min": 90}]},
+        {"state": "idle", "usage": []},
     ]
     for _, path in modes():
         with source(path):
@@ -107,10 +127,13 @@ def test_garbage_values_do_not_crash():
         {"state": "nonsense"},
         {"state": "WORKING", "counts": [1, 2, 3], "usage": "lots"},
         {"state": "idle", "counts": {"working": "2", "idle": -4, "waiting": 1e9}},
-        {"state": "idle", "usage": {"session_pct": float("nan"), "week_pct": float("inf")}},
-        {"state": "idle", "usage": {"session_pct": -20, "session_reset_min": -5, "week_pct": 250,
-                                    "week_reset_min": 10 ** 7}},
-        {"state": "idle", "usage": {"session_pct": True, "week_pct": "57"}},
+        {"state": "idle", "usage": meters(("5H", float("nan"), None), ("7D", float("inf"), None))},
+        {"state": "idle", "usage": meters(("5H", -20, -5), ("7D", 250, 10 ** 7))},
+        {"state": "idle", "usage": meters(("5H", True, None), ("7D", "57", "soon"), ("FABLE", 10, float("nan")))},
+        {"state": "idle", "usage": [None, "7D", 5, {"pct": 5}, {"label": 7, "pct": 5}, {"label": "", "pct": 5},
+                                    {"label": "🙂", "pct": 5}, {"label": "X" * 200, "pct": 5, "reset_min": 1}]},
+        {"state": "idle", "usage": {"session_pct": 42, "week_pct": 18}},  # the old dict shape: no meters
+        {"state": "idle", "usage": ({"label": "7D", "pct": 5},)},
         {"state": "waiting", "attention": 12345},
         {"state": "waiting", "attention": "¿Permiso? «sí» — ñandú ÉXITO 🙂"},
         {"state": "waiting", "attention": "A very long attention message that cannot possibly fit " * 3},
@@ -126,15 +149,17 @@ def test_garbage_values_do_not_crash():
 
 
 def test_all_none_usage_draws_no_meters():
-    """A usage dict with only None numbers looks exactly like no usage."""
-    empty = {"session_pct": None, "session_reset_min": 30, "week_pct": None, "week_reset_min": 600}
+    """Meters without a percentage (or without a label, or the old dict shape)
+    look exactly like no usage."""
     for _, path in modes():
         with source(path):
-            a, _ = render.render_scene({"state": "idle", "counts": {"idle": 1}, "usage": empty})
             b, _ = render.render_scene({"state": "idle", "counts": {"idle": 1}, "usage": None})
-            assert [f.tobytes() for f in a] == [f.tobytes() for f in b]
+            for empty in (meters(("5H", None, 30), ("7D", None, 600)), [{"label": "", "pct": 50}], [],
+                          {"session_pct": 42, "session_reset_min": 130, "week_pct": 18, "week_reset_min": 4560}):
+                a, _ = render.render_scene({"state": "idle", "counts": {"idle": 1}, "usage": empty})
+                assert [f.tobytes() for f in a] == [f.tobytes() for f in b], empty
             c, _ = render.render_scene({"state": "idle", "counts": {"idle": 1}, "usage": USAGE})
-            assert c[0].tobytes() != a[0].tobytes()
+            assert c[0].tobytes() != b[0].tobytes()
 
 
 def test_deterministic():
@@ -144,6 +169,134 @@ def test_deterministic():
             a, ms_a = render.render_scene(scene)
             b, ms_b = render.render_scene(dict(scene))
             assert ms_a == ms_b and [f.tobytes() for f in a] == [f.tobytes() for f in b]
+
+
+# ---------------------------------------------------------------------------
+# usage meters
+# ---------------------------------------------------------------------------
+def still(usage, state="idle"):
+    frames, _ = render.render_scene({"state": state, "counts": {"idle": 1}, "usage": usage, "animation": "off"})
+    return frames[0]
+
+
+def drawn_text(usage, state="idle"):
+    """[(x, y, text, color, scale)] of every text drawn for a still scene."""
+    calls = []
+    real = font.draw_text
+
+    def record(draw, xy, text, color, scale=1, spacing=1):
+        calls.append((xy[0], xy[1], text, color, scale))
+        return real(draw, xy, text, color, scale, spacing)
+
+    with mock.patch.object(render.font, "draw_text", record):
+        still(usage, state)
+    return calls
+
+
+def test_meters_painted_in_canonical_order():
+    for _, path in modes():
+        with source(path):
+            for given, canonical in (
+                    (together(meters(("FABLE", 52, 3240), ("7D", 44, 3240))), USAGE),
+                    (meters(("FABLE", 52, 3240), ("5H", 10, 30)), meters(("5H", 10, 30), ("FABLE", 52, 3240))),
+                    (meters(("7D", 18, 4560), ("5H", 42, 130)), USAGE_OWN_RESETS)):
+                assert still(given).tobytes() == still(canonical).tobytes(), given
+
+
+def test_more_than_two_meters_keeps_the_fullest_two():
+    for _, path in modes():
+        with source(path):
+            for given, shown in (
+                    (meters(("5H", 10, 30), ("7D", 80, 3240), ("FABLE", 90, 3240)),
+                     meters(("7D", 80, 3240), ("FABLE", 90, 3240))),
+                    (meters(("FABLE", 90, 3240), ("7D", 10, 3240), ("5H", 95, 30)),
+                     meters(("5H", 95, 30), ("FABLE", 90, 3240))),
+                    (meters(("OPUS", 50, None), ("FABLE", 50, None), ("7D", 50, None), ("5H", 50, None)),
+                     meters(("5H", 50, None), ("7D", 50, None)))):  # tie: canonical order wins
+                assert still(given).tobytes() == still(shown).tobytes(), given
+    picked = render._pick_meters([render._Meter(*m) for m in (("A", 5, None), ("B", 70, None), ("C", 60, None))])
+    assert [m.label for m in picked] == ["B", "C"]  # unknown labels keep the order given
+
+
+def test_one_meter_fills_the_row():
+    """No empty half: a single meter's bar runs the full width."""
+    for _, path in modes():
+        with source(path):
+            for usage in (meters(("FABLE", 52, 3240)), meters(("7D", 0, None))):
+                img = still(usage)
+                assert img.getpixel((150, 106)) != render.BG, usage  # right end of the full-width bar
+                assert img.getpixel((8, 106)) != render.BG, usage
+            two = still(USAGE)
+            assert two.getpixel((80, 100)) == render.BG  # the gap between the two columns
+
+
+def test_shared_reset_is_drawn_once():
+    # 5 min apart: quantize_usage decides they reset together and marks them
+    for usage in (USAGE, sync.quantize_usage(meters(("7D", 44, 3081), ("FABLE", 52, 3086)))):
+        texts = drawn_text(usage)
+        latest = render.format_reset(max(m["reset_min"] for m in usage))
+        shown = [t for t in texts if t[2] == latest]
+        assert len(shown) == 1, texts
+        assert any(t[2] == render.SHARED_RESET_PREFIX for t in texts)
+        x, y = shown[0][:2]
+        assert 40 < x < 120 and y > 100  # one line under (and between) both meters
+        assert {"7D", "FABLE", "44%", "52%"} <= {t[2] for t in texts}
+
+
+def test_different_resets_keep_their_own():
+    for usage in (USAGE_OWN_RESETS, meters(("5H", 44, 30), ("FABLE", 52, 36)),  # 6 min apart
+                  meters(("7D", 44, 3240), ("FABLE", 52, None))):
+        texts = drawn_text(usage)
+        assert not any(t[2] == render.SHARED_RESET_PREFIX for t in texts), usage
+        for meter, x0 in zip(usage, (8, 88)):
+            reset = render.format_reset(meter["reset_min"])
+            if reset:
+                assert [(t[0], t[4]) for t in texts if t[2] == reset] == [(x0, 2)], (usage, texts)
+    # equal countdowns not marked as resetting together: each column shows its own
+    texts = drawn_text(meters(("7D", 44, 3240), ("FABLE", 52, 3240)))
+    assert not any(t[2] == render.SHARED_RESET_PREFIX for t in texts)
+    assert sorted((t[0], t[4]) for t in texts if t[2] == "2d6h") == [(8, 2), (88, 2)]
+    # the two layouts really differ
+    assert still(USAGE).tobytes() != still(meters(("7D", 44, 3240), ("FABLE", 52, 3600))).tobytes()
+
+
+def test_single_meter_shows_its_reset():
+    texts = drawn_text(meters(("FABLE", 52, 3240)))
+    assert [(t[2], t[4]) for t in texts if t[2] == "2d6h"] == [("2d6h", 2)]
+    assert not any(t[2] == render.SHARED_RESET_PREFIX for t in texts)
+
+
+def test_shared_reset_rule():
+    """render never judges "same reset" itself: it shows one countdown only
+    for the pair sync.quantize_usage marked, and only if they agree."""
+    m = render._Meter
+    assert render._shared_reset([m("7D", 1, 3240, True), m("FABLE", 2, 3240, True)]) == "2d6h"
+    assert render._shared_reset([m("7D", 1, 3240), m("FABLE", 2, 3240)]) is None          # not marked
+    assert render._shared_reset([m("7D", 1, 3240, True), m("FABLE", 2, 3240)]) is None    # one marked
+    assert render._shared_reset([m("7D", 1, 3081, True), m("FABLE", 2, 3086, True)]) is None  # disagree
+    assert render._shared_reset([m("7D", 1, None, True), m("FABLE", 2, None, True)]) is None
+    assert render._shared_reset([m("7D", 1, 3081, True)]) is None
+
+
+def test_labels_fit_their_slot():
+    assert render._fit_label("FABLE", 64) == "FABLE"
+    assert render._fit_label("SONNET 4.5", 40) == "SONNET"      # whole words, not "SONNET 4"
+    assert render._fit_label("SONNET 4.5", 20) == "SON"
+    assert render._fit_label("ABCDEFGHIJKLMNOP", 64) == "ABCDEFGHIJK"  # 63 px
+    for usage in (meters(("7D", 100, 9720), ("SUPERCALIFRAGILISTIC", 100, 9720)),
+                  meters(("7D", 100, 9720), ("SUPERCALIFRAGILISTIC", 100, 600))):
+        for x, y, text, _, scale in drawn_text(usage):
+            column = 8 if x < 80 else 88
+            if y < 100:  # captions and numbers stay inside their 64 px column
+                assert x + font.text_width(text, scale) <= column + 64, (text, usage)
+    # one meter: the label gets the room left by number and countdown, never overlapping them
+    for reset_min, expected in ((600, ("SONNET 4.5", "100%", "10h")), (135, ("SONNET", "100%", "2h15")),
+                                (9720, ("SONNE", "100%", "6d18h"))):
+        label, pct, reset = [t for t in drawn_text(meters(("SONNET 4.5", 100, reset_min))) if t[1] >= 80]
+        assert (label[2], pct[2], reset[2]) == expected
+        assert label[0] + font.text_width(label[2], 1) < pct[0]
+        assert pct[0] + font.text_width(pct[2], 2) < reset[0]
+        assert reset[0] + font.text_width(reset[2], 2) <= 152
 
 
 # ---------------------------------------------------------------------------
@@ -286,8 +439,11 @@ def test_common_scenes_keep_their_animation():
     for name, path in modes():
         with source(path):
             working = [{"state": "working", "counts": {"working": 2, "idle": 1}, "usage": USAGE},
-                       {"state": "working", "counts": {"working": 1}, "usage": {
-                           "session_pct": 100, "session_reset_min": 285, "week_pct": 100, "week_reset_min": 8460}}]
+                       {"state": "working", "counts": {"working": 2, "idle": 1}, "usage": USAGE_OWN_RESETS},
+                       {"state": "working", "counts": {"working": 1},
+                        "usage": together(meters(("7D", 100, 8460), ("FABLE", 100, 8460)))},
+                       {"state": "working", "counts": {"working": 1},
+                        "usage": meters(("5H", 100, 285), ("7D", 100, 8460))}]
             for scene in (working if name == "file" else []) + [
                 {"state": "waiting", "counts": {"waiting": 1}, "attention": "Permission needed!", "usage": USAGE},
                 {"state": "waiting", "counts": {"waiting": 2}, "attention": "Question for you", "usage": USAGE},

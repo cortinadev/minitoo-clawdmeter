@@ -20,7 +20,7 @@ BlueZ socket). Both open RFCOMM "channel" directly (1 on the MiniToo).
 "brightness" (0-100), when set, is sent to the device only when it changes.
 "animation" is "all" (animate every state), "attention" (animate only when a
 session is waiting for you) or "off" (still frames).
-"usage" toggles the 5 h / 7 day usage bars; "usage_ttl" is how long a fetched
+"usage" toggles the usage meters (5H, 7D, per model); "usage_ttl" is how long a fetched
 value is reused (seconds, at least 60). Sessions not updated for
 "stale_hours" are dead.
 
@@ -53,8 +53,19 @@ _FALSE = {"0", "false", "no", "off", ""}
 # Runtime file shared by usage.py (writer) and the hook (reads its mtime only).
 USAGE_CACHE = "usage_cache.json"
 
-# Each usage refresh is a real (tiny) API call; never more often than this.
+# Each usage refresh is an API request (and its fallback a tiny paid
+# completion); never more often than this.
 MIN_USAGE_TTL = 60
+
+# Meters whose resets are at most this many minutes apart reset together: the
+# screen shows that time once. Decided once, on the exact reset times, by
+# sync.quantize_usage (see meters.same_reset). The API gives limits that
+# reset together microseconds apart.
+SAME_RESET_MIN = 5
+
+# A reset further away than this (minutes; 31 days) is treated as unknown:
+# no real limit is that long, and the countdown text would not fit.
+MAX_RESET_MIN = 31 * 24 * 60
 
 
 # ---------------------------------------------------------------------------

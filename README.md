@@ -2,8 +2,8 @@
 
 Claude Code status on a **Divoom MiniToo** (160x128 TFT): Clawd plus the
 combined state of every Claude Code session open on your computer, and your
-5-hour and 7-day usage meters. When a session needs you, a big alert takes
-over the screen.
+usage meters (5-hour session, 7-day, and per-model weekly limits). When a session
+needs you, a big alert takes over the screen.
 
 ![All screens, rendered with the bundled static sprites](previews/states.png)
 
@@ -26,7 +26,8 @@ This is a status board, not a real-time display. Measured on a MiniToo
   the audio.
 - **Only one client can talk to it at a time.** While an update is being sent,
   the Divoom app cannot connect.
-- Usage numbers come from a tiny API request (see [Usage](#usage-meters)).
+- Usage numbers come from your account's usage endpoint, which costs no tokens
+  (see [Usage](#usage-meters)).
 
 ## How it works
 
@@ -44,6 +45,12 @@ The hook never touches Bluetooth or the network, so it does not slow Claude
 Code down. Sync runs separately, takes a device lock, and skips the send when
 the scene is identical to what the screen already shows.
 
+There is **no resident process**: each hook event starts a short-lived process
+that exits when it is done. Because nothing runs in the background, usage is
+refreshed only when an event makes a sync happen; `watch-usage` is an optional
+loop that refreshes it (and syncs) on a timer, for when usage changes without
+any Claude Code event.
+
 ## Requirements
 
 - A Divoom MiniToo, paired with your computer (it can also be in use as a
@@ -52,8 +59,9 @@ the scene is identical to what the screen already shows.
   compile the Bluetooth helper. This is the only tested transport.
 - Python 3.9+ and [Pillow](https://pypi.org/project/Pillow/).
 - [Claude Code](https://claude.com/claude-code), logged in.
-- Linux has an untested `rfcomm` transport (BlueZ socket); see
-  [Limitations](#limitations).
+- Linux has an `rfcomm` transport (BlueZ socket) that was written but never
+  tried on real hardware; see [Limitations](#limitations). Windows is not
+  supported.
 
 ## Install
 
@@ -127,26 +135,69 @@ hook could identify that process (checked at the next event of any session).
 The "waiting for your input" notification Claude Code sends about a minute
 after every stop is deliberately treated as idle, not waiting.
 
+![Working: Clawd at a laptop, 7D and FABLE meters sharing one reset line](previews/working-7d-fable.png)
+![Waiting: amber banner with the message, Clawd below, session counts](previews/waiting-attention.png)
+![Sleep: Clawd asleep with 7D and FABLE meters](previews/sleep.png)
+![Idle with two meters that reset at different times (5H and 7D), each with its own countdown](previews/idle-5h-7d.png)
+
+*Enlarged 4x, with example values. Working and sleep show 7D plus a per-model
+meter (FABLE) resetting together, hence the single `RESETS IN ...` line; the
+last one shows 5H and 7D with a countdown each. The waiting screen has no
+meters.*
+
 An `error` screen (red Clawd with "!") exists for previews and `test`, but the
 hooks never produce it.
 
 ### Usage meters
 
-Two meters, **5H** and **7D**: percentage, a bar coloured by level (green below
-50%, amber below 75%, orange below 90%, red above), and the time until reset
-(e.g. `45m`, `2h15`, `3d6h`). Reset times are rounded up, so the screen never
-promises a reset sooner than the real one.
+The usage is a list of meters, each with a label, a percentage and a reset time:
 
-- The numbers come from one minimal request (`max_tokens=1`, Haiku) to the
-  Anthropic API, authenticated with your Claude Code login (read from
+- **5H**: the 5-hour session window, when your account has one.
+- **7D**: the weekly limit for all models.
+- **One per model-specific weekly limit** your account reports, labelled with
+  the model name in capitals (e.g. `FABLE`). Names are reduced to what the
+  screen font can draw (accents stripped; emoji, CJK and control characters
+  dropped); a name with nothing drawable is skipped. Limits whose labels would
+  read the same (`Fable` / `Fáble`) are one meter, the fuller one; a limit
+  named like `5H` or `7D` never replaces those windows. At most 8 meters are
+  kept per refresh. Labels too long for their slot are cut on screen, by whole
+  words.
+
+The screen paints **at most two**: in the order 5H, 7D, then the rest; if there
+are more than two, the two with the highest percentage. Each shows its
+percentage, a bar coloured by level (green below 50%, amber below 75%, orange
+below 90%, red above), and the time until reset (e.g. `45m`, `2h15`, `3d6h`).
+Reset times are rounded up, so the screen never promises a reset sooner than
+the real one. A reset more than 31 days away is treated as unknown (no
+countdown). Only the painted meters' countdowns count as a change worth
+re-sending the screen for.
+
+- **Reset line.** If the two painted meters reset at the same time (at most
+  5 minutes apart, judged on the exact reset times), the screen shows a single
+  `RESETS IN ...` line under both; otherwise each meter shows its own reset. A
+  single meter takes the full width.
+- **Source.** The numbers come from the account usage endpoint
+  (`/api/oauth/usage`), authenticated with your Claude Code login (read from
   `~/.claude/.credentials.json` or the macOS Keychain; the token is only held in
-  memory). The rate-limit headers of the response carry the usage. It is a real
-  completion, so it has a **small cost per query**.
+  memory, and a malformed one is treated as missing). It costs no tokens.
+  Redirects are never followed, so the token is only sent to
+  `api.anthropic.com`. It is **not officially documented**, so it is parsed
+  defensively and may change.
+- **Fallback.** Only if the endpoint answers badly (HTTP error or redirect,
+  invalid JSON, no usage data), one minimal request (`max_tokens=1`, Haiku) is made to
+  `/v1/messages` and the rate-limit headers of the response are read. That is a
+  real completion, so it has a **small cost**; it only gives 5H and 7D. With no
+  token, or if the host is unreachable, there is no fallback.
 - Results are cached (`usage_ttl`, default 5 min, minimum 1 min). Failed
   attempts also respect the cache window. Data older than 2 hours is not shown.
-- **Some accounts return no 5-hour window data.** Then only the weekly meter
-  is shown, full width.
+  A meter whose reset time has already passed is dropped until the next refresh.
+- **Some accounts have no 5-hour window.** Then 5H is simply absent (e.g. 7D and
+  a model meter are shown instead).
 - With no usage data at all, Clawd moves down and a status word is shown instead.
+- `watch-usage` (optional) refreshes the usage and syncs on a timer; without it
+  the meters update whenever a hook event triggers a sync.
+- Which meters were found and from which source is listed by `status`, `doctor`
+  and `watch-usage`.
 - Turn it all off with `configure --no-usage`: the API is never called.
 
 ### Animations
@@ -171,6 +222,18 @@ the renderer uses it automatically when present. Do not commit or redistribute
 it. `python3 previews/make_previews.py` regenerates `previews/states.png` and,
 if the local file exists, a git-ignored `previews/local/` folder.
 
+All the screenshots in this README are rendered with the bundled sprites only.
+The single-scene ones were made with the animation file disabled, for example:
+
+```bash
+MINITOO_CLAWDMETER_ANIMATIONS=off ./minitoo-clawdmeter preview working \
+    --working 2 --idle 1 --meter 7D:44:3240 --meter FABLE:52:3240 --scale 4 \
+    -o previews/working-7d-fable.png
+```
+
+(`MINITOO_CLAWDMETER_ANIMATIONS` points to another animation file; `off`
+disables it.)
+
 ## Commands
 
 Run `./minitoo-clawdmeter COMMAND --help` for every flag.
@@ -179,11 +242,11 @@ Run `./minitoo-clawdmeter COMMAND --help` for every flag.
 |---|---|
 | `list-devices` | List paired Bluetooth devices and highlight the MiniToo (macOS, via `system_profiler`) |
 | `configure` | Save settings to the config file |
-| `doctor` | Check config, helper, hooks, token and ping the device (`--no-ping` to skip it) |
-| `status` | Sessions, aggregate state, cached usage and last sent screen; no device access (`--json`) |
+| `doctor` | Check config, helper, hooks, token, usage meters and ping the device (`--no-ping` to skip it) |
+| `status` | Sessions, aggregate state, cached usage meters (and their source) and last sent screen; no device access (`--json`) |
 | `install-hooks` / `uninstall-hooks` | Add or remove the Claude Code hooks |
 | `sync` | Send the current state if the screen is out of date (`--force` to send anyway) |
-| `watch-usage` | Refresh usage and sync every `--interval` seconds (default `usage_ttl`); `--once` for a single pass |
+| `watch-usage` | Refresh usage and sync every `--interval` seconds (default `usage_ttl`); prints the meters each pass; `--once` for a single pass |
 | `preview STATE` | Render a scene to `.png` or `.gif` without a device |
 | `show STATE` | Send a manual scene to the device |
 | `test` | Cycle every state on the device, then restore the live one (`--no-restore`, `--delay`) |
@@ -193,12 +256,19 @@ Run `./minitoo-clawdmeter COMMAND --help` for every flag.
 `STATE` is `working`, `waiting`, `idle`, `sleep` or `error`. Scene flags for
 `preview` and `show`: `--working N --waiting N --idle N`, `--attention TEXT`,
 `--session-pct`, `--session-reset MIN`, `--week-pct`, `--week-reset MIN`,
-`--live-usage`. Examples:
+`--meter LABEL:PCT[:MIN]`, `--live-usage`. `--meter` is repeatable and takes any
+meter, e.g. a per-model one (`--meter FABLE:52:3000`); `--session-*` and
+`--week-*` are shortcuts for the `5H` and `7D` meters. `MIN` (in `--meter`,
+`--session-reset` and `--week-reset`) is a whole number from 0 to 44640 (31
+days); a `LABEL` with nothing the screen can draw is rejected. Flags replace
+the matching meter of `--live-usage`. Examples:
 
 ```bash
 ./minitoo-clawdmeter preview waiting --attention "Permission needed!" -o waiting.png
 ./minitoo-clawdmeter preview working --working 2 --idle 1 \
     --session-pct 61 --session-reset 45 --week-pct 40 --week-reset 1080 -o working.gif
+./minitoo-clawdmeter preview idle --week-pct 44 --week-reset 3000 \
+    --meter FABLE:52:3000 -o idle.png
 ./minitoo-clawdmeter status
 ```
 
@@ -216,7 +286,7 @@ usage cache, locks and the log live in the same folder; move it all with
 | `channel` | `MINITOO_CHANNEL` | `1` | RFCOMM channel (1 on the MiniToo) |
 | `brightness` | `MINITOO_BRIGHTNESS` | none | 0-100; when set, sent only when it changes. Untested on hardware |
 | `animation` | `MINITOO_ANIMATION` | `all` | `all`, `attention` or `off` |
-| `usage` | `MINITOO_USAGE` | `true` | Show 5H/7D meters; `false` never calls the API |
+| `usage` | `MINITOO_USAGE` | `true` | Show the usage meters (5H, 7D, per model); `false` never calls the API |
 | `usage_ttl` | `MINITOO_USAGE_TTL` | `300` | Seconds a fetched usage value is reused (minimum 60) |
 | `stale_hours` | `MINITOO_STALE_HOURS` | `12` | Sessions silent this long are dropped |
 
@@ -239,20 +309,28 @@ usage cache, locks and the log live in the same folder; move it all with
   succeeds). Hook events also retry, but not the same scene within a minute.
   Log: `~/.config/minitoo-clawdmeter/minitoo-clawdmeter.log`.
 - **No usage bars**: `doctor` shows whether an OAuth token was found. Without it,
-  or offline, the meters are simply empty. Some accounts only report the
-  weekly window.
+  or offline, the meters are simply empty. `status` shows the last error and
+  which source the cached meters came from. Some accounts have no 5-hour window.
 - **Force a refresh**: `./minitoo-clawdmeter sync --force`.
+- **You pressed a button on the MiniToo and the screen changed mode** (or
+  showed something else): the device is no longer on the scene we sent, and
+  nothing here notices. `./minitoo-clawdmeter sync --force`, or simply the next
+  state change, brings the scene back.
 
 ## Limitations
 
 - About 4 s per update; not a real-time display.
 - One Bluetooth client at a time; the Divoom app cannot connect during a send.
-- Tested only on macOS with a MiniToo on firmware 2.4.0.
+- Tested only on macOS with a MiniToo on firmware 2.4.0. Windows is not
+  supported.
+- The MiniToo's own buttons can switch it to another mode; the project does not
+  detect that (see Troubleshooting).
 - **Not tested**: the Linux `rfcomm` transport (covered only by unit tests with
   a fake socket), the `brightness` command on real hardware, and the MiniToo's
   buttons (`tools/listen_buttons.py` is an experiment for mapping them).
-- Usage depends on an undocumented behaviour (rate-limit headers on API
-  responses) and on what your account type reports; it can stop working.
+- Usage depends on an undocumented endpoint (`/api/oauth/usage`), with rate-limit
+  headers as a fallback, and on what your account type reports; it can stop
+  working. At most two meters fit on screen.
 - The device protocol is documented in the header of
   `minitoo_clawdmeter/protocol.py`. Some opcodes lock up the MiniToo until it
   is power-cycled by hand; the code refuses to send them.

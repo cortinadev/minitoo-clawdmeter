@@ -9,6 +9,7 @@ inside the commands that need it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
@@ -69,7 +70,7 @@ def _require_mac(cfg):
 def _fmt_minutes(minutes) -> str:
     if minutes is None:
         return "?"
-    minutes = int(minutes)
+    minutes = max(0, math.ceil(minutes))  # rounded up, like the screen
     if minutes < 60:
         return "%dm" % minutes
     if minutes < 24 * 60:
@@ -80,18 +81,30 @@ def _fmt_minutes(minutes) -> str:
     return "%dd%dh" % (d, h) if h else "%dd" % d
 
 
-def _fmt_usage(u) -> str:
-    if not u:
+def _fmt_usage(meters) -> str:
+    """Scene meters -> "7D: 44% (resets in 2d6h), FABLE: 52% (...)"."""
+    if not meters:
         return "unavailable"
     parts = []
-    for label, pct_key, reset_key in (("5h", "session_pct", "session_reset_min"), ("7d", "week_pct", "week_reset_min")):
-        pct = u.get(pct_key)
-        if pct is None and u.get(reset_key) is None:
-            parts.append("%s: n/a" % label)
-            continue
-        pct_txt = "?" if pct is None else "%.0f%%" % pct
-        parts.append("%s: %s (resets in %s)" % (label, pct_txt, _fmt_minutes(u.get(reset_key))))
+    for meter in meters:
+        pct = meter.get("pct")
+        reset = meter.get("reset_min")
+        parts.append("%s: %s%s" % (meter.get("label") or "?", "?" if pct is None else "%.0f%%" % pct,
+                                   "" if reset is None else " (resets in %s)" % _fmt_minutes(reset)))
     return ", ".join(parts)
+
+
+def _fmt_usage_cache(cache, now) -> str:
+    """One line about the usage cache (status / doctor)."""
+    from . import usage
+    if not cache:
+        return "empty (filled by the next sync)"
+    meters = usage.cached_summary(cache, now, max_age=None)
+    fetched = cache.get("fetched_at")
+    age = ("fetched %s ago via %s" % (_fmt_age(now - fetched), cache.get("source") or "?")
+           if isinstance(fetched, (int, float)) and fetched else "never fetched")
+    err = "  last error: %s" % cache["error"] if cache.get("error") else ""
+    return "%s (%s)%s" % (_fmt_usage(meters), age, err)
 
 
 def _fmt_age(seconds: float) -> str:
@@ -121,23 +134,24 @@ def _scene_from_args(args, cfg) -> dict:
     if attention is None and args.state == "waiting":
         attention = "Permission needed!"
 
-    usage_data = None
-    if args.live_usage:
-        from . import usage
-        usage_data = usage.get_usage(cfg)
-    manual = {
-        "session_pct": args.session_pct, "session_reset_min": args.session_reset,
-        "week_pct": args.week_pct, "week_reset_min": args.week_reset,
-    }
-    if any(v is not None for v in manual.values()):
-        usage_data = dict(usage_data or {})
-        usage_data.update({k: v for k, v in manual.items() if v is not None})
+    from . import usage
+    meters = [dict(m) for m in (usage.get_usage(cfg) or [])] if args.live_usage else []
+    manual = [{"label": usage.SESSION_LABEL, "pct": args.session_pct, "reset_min": args.session_reset},
+              {"label": usage.WEEK_LABEL, "pct": args.week_pct, "reset_min": args.week_reset}]
+    for given in manual + list(args.meter or []):
+        # A flag replaces what it gives of the meter with the same label (from
+        # --live-usage); a new meter needs a percentage.
+        same = next((m for m in meters if m["label"] == given["label"]), None)
+        if same is not None:
+            same.update({k: v for k, v in given.items() if v is not None})
+        elif given["pct"] is not None:
+            meters.append(dict(given))
 
     return {
         "state": args.state,
         "counts": counts,
         "attention": attention if args.state == "waiting" else None,
-        "usage": sync.quantize_usage(usage_data),
+        "usage": sync.quantize_usage(meters),
         "animation": cfg["animation"],
     }
 
@@ -275,14 +289,16 @@ def cmd_brightness(args):
 
 TEST_SCENES = [
     {"state": "working", "counts": {"working": 2, "waiting": 0, "idle": 1}, "attention": None,
-     "usage": {"session_pct": 34, "session_reset_min": 135, "week_pct": 12, "week_reset_min": 4680}},
+     "usage": [{"label": "7D", "pct": 12, "reset_min": 4680}, {"label": "FABLE", "pct": 34, "reset_min": 4680}]},
     {"state": "waiting", "counts": {"working": 1, "waiting": 1, "idle": 0}, "attention": "Permission needed!",
-     "usage": {"session_pct": 61, "session_reset_min": 45, "week_pct": 40, "week_reset_min": 1080}},
+     "usage": [{"label": "7D", "pct": 40, "reset_min": 1080}, {"label": "FABLE", "pct": 61, "reset_min": 1080}]},
+    # three meters: the screen keeps the two fullest (5H and 7D here)
     {"state": "idle", "counts": {"working": 0, "waiting": 0, "idle": 2}, "attention": None,
-     "usage": {"session_pct": 88, "session_reset_min": 20, "week_pct": 71, "week_reset_min": 600}},
+     "usage": [{"label": "5H", "pct": 88, "reset_min": 20}, {"label": "7D", "pct": 71, "reset_min": 600},
+               {"label": "FABLE", "pct": 64, "reset_min": 600}]},
     {"state": "sleep", "counts": {"working": 0, "waiting": 0, "idle": 0}, "attention": None, "usage": None},
     {"state": "error", "counts": {"working": 0, "waiting": 0, "idle": 0}, "attention": None,
-     "usage": {"session_pct": 100, "session_reset_min": 15, "week_pct": None, "week_reset_min": None}},
+     "usage": [{"label": "FABLE", "pct": 100, "reset_min": 900}]},
 ]
 
 
@@ -294,7 +310,8 @@ def cmd_test(args):
     def action():
         with sync.device_lock(on_wait=_lock_notice):
             for i, base in enumerate(TEST_SCENES):
-                scene = dict(base, animation=cfg["animation"])
+                # Through quantize_usage like a live scene: it decides what is painted.
+                scene = dict(base, usage=sync.quantize_usage(base["usage"]), animation=cfg["animation"])
                 print("  %s ..." % scene["state"], end="", flush=True)
                 try:
                     result = sync.send_scene(scene, cfg, brightness=_brightness_to_apply(cfg) if i == 0 else None)
@@ -388,14 +405,8 @@ def cmd_status(args):
     cache = usage.read_cache()
     if not cfg["usage"]:
         print("\nUsage cache: disabled")
-    elif not cache:
-        print("\nUsage cache: empty (filled by the next sync)")
     else:
-        summary = usage.summarize(cache.get("raw"), now) if cache.get("raw") else None
-        fetched = cache.get("fetched_at")
-        age = "fetched %s ago" % _fmt_age(now - fetched) if fetched else "never fetched"
-        err = "  last error: %s" % cache["error"] if cache.get("error") else ""
-        print("\nUsage cache: %s (%s)%s" % (_fmt_usage(summary), age, err))
+        print("\nUsage cache: %s" % _fmt_usage_cache(cache, now))
 
     st = sync.read_sync_state()
     if st.get("signature"):
@@ -411,8 +422,7 @@ def cmd_status(args):
             print("  a background retry is pending")
     # Same scene a sync would build now, but without deleting stale sessions.
     current = state.scene_core(agg, cfg)
-    cached_usage = usage.summarize(cache.get("raw"), now) if cache and cache.get("raw") and cfg["usage"] else None
-    current["usage"] = sync.quantize_usage(cached_usage)
+    current["usage"] = sync.quantize_usage(usage.cached_summary(cache, now) if cfg["usage"] else None)
     in_sync = sync.signature(current) == st.get("signature")
     print("  screen %s" % ("matches the current state" if in_sync else "differs from the current state (next sync will send)"))
 
@@ -482,6 +492,12 @@ def cmd_doctor(args):
         has_token = bool(usage.get_token())
         results.append(_check("OAuth token for usage", has_token, "found" if has_token else
                               "not found (usage bars will be empty)", None if has_token else "WARN"))
+        # What the last refresh got (no network here; `watch-usage --once` refreshes).
+        cache = usage.read_cache()
+        if cache and not cache.get("meters") and cache.get("error"):
+            results.append(_check("usage data", False, cache["error"], "WARN"))
+        else:
+            print("  [info] usage: %s" % _fmt_usage_cache(cache, time.time()))
     else:
         print("  [info] usage display disabled")
 
@@ -559,11 +575,33 @@ def cmd_uninstall_hooks(args):
 def build_parser():
     import argparse
 
+    from . import config, meters
+
     def pct(value):
         number = float(value)
         if not 0 <= number <= 100:
             raise argparse.ArgumentTypeError("must be 0-100")
         return number
+
+    def reset(value):
+        """Minutes until a reset: a whole number, 0 to config.MAX_RESET_MIN
+        (further away counts as unknown everywhere, and would not fit)."""
+        minutes = int(value)
+        if not 0 <= minutes <= config.MAX_RESET_MIN:
+            raise argparse.ArgumentTypeError("minutes must be 0-%d (31 days)" % config.MAX_RESET_MIN)
+        return minutes
+
+    def meter(value):
+        """LABEL:PCT[:RESET_MIN] -> scene meter, e.g. FABLE:52:3000."""
+        parts = value.split(":")
+        if len(parts) not in (2, 3) or not parts[0].strip():
+            raise argparse.ArgumentTypeError("expected LABEL:PCT or LABEL:PCT:RESET_MIN, e.g. FABLE:52:3000")
+        label = meters.label(parts[0])
+        if not label:
+            raise argparse.ArgumentTypeError("LABEL %r has nothing the screen can draw (use letters, digits "
+                                             "or basic punctuation)" % parts[0].strip())
+        minutes = reset(parts[2]) if len(parts) == 3 and parts[2].strip() else None
+        return {"label": label, "pct": pct(parts[1]), "reset_min": minutes}
 
     dev = argparse.ArgumentParser(add_help=False)
     g = dev.add_argument_group("device overrides (flag > MINITOO_* env > config file)")
@@ -575,7 +613,8 @@ def build_parser():
     g = app.add_argument_group("display overrides (flag > MINITOO_* env > config file)")
     g.add_argument("--brightness", type=int, help="0-100, sent only when it changes")
     g.add_argument("--animation", choices=ANIMATIONS, help="animate all states, only attention, or none")
-    g.add_argument("--usage", dest="usage", action="store_true", default=None, help="show 5h/7d usage")
+    g.add_argument("--usage", dest="usage", action="store_true", default=None,
+                   help="show the usage meters (5H, 7D, per model)")
     g.add_argument("--no-usage", dest="usage", action="store_false", help="hide usage, never call the API")
     g.add_argument("--usage-ttl", type=float, help="seconds a fetched usage value is reused (default 300)")
     g.add_argument("--stale-hours", type=float, help="sessions idle this long are dropped (default 12)")
@@ -587,10 +626,15 @@ def build_parser():
     g.add_argument("--waiting", dest="waiting_count", type=int, metavar="N", help="sessions waiting")
     g.add_argument("--idle", dest="idle_count", type=int, metavar="N", help="sessions idle")
     g.add_argument("--attention", metavar="TEXT", help="message when state is waiting")
-    g.add_argument("--session-pct", type=pct, metavar="PCT", help="5-hour usage 0-100")
-    g.add_argument("--session-reset", type=int, metavar="MIN", help="minutes until the 5-hour reset")
-    g.add_argument("--week-pct", type=pct, metavar="PCT", help="7-day usage 0-100")
-    g.add_argument("--week-reset", type=int, metavar="MIN", help="minutes until the 7-day reset")
+    g.add_argument("--session-pct", type=pct, metavar="PCT", help="5-hour (5H) usage 0-100")
+    max_min = config.MAX_RESET_MIN
+    g.add_argument("--session-reset", type=reset, metavar="MIN",
+                   help="minutes until the 5-hour reset (0-%d)" % max_min)
+    g.add_argument("--week-pct", type=pct, metavar="PCT", help="7-day (7D) usage 0-100")
+    g.add_argument("--week-reset", type=reset, metavar="MIN", help="minutes until the 7-day reset (0-%d)" % max_min)
+    g.add_argument("--meter", type=meter, action="append", metavar="LABEL:PCT[:MIN]",
+                   help="any meter, e.g. a per-model one: FABLE:52:3000 (repeatable; 2 shown at most; "
+                        "MIN 0-%d)" % max_min)
     g.add_argument("--live-usage", action="store_true", help="start from the real (cached) usage")
 
     p = argparse.ArgumentParser(prog="minitoo-clawdmeter",

@@ -27,33 +27,48 @@ from PIL import Image, ImageDraw  # noqa: E402
 from minitoo_clawdmeter import animations, font, render  # noqa: E402
 from minitoo_clawdmeter.protocol import HEIGHT, WIDTH, encode_jpeg  # noqa: E402
 
-USAGE = {"session_pct": 42, "session_reset_min": 130, "week_pct": 18, "week_reset_min": 4560}
+def meters(*items):
+    """("7D", 44, 3240), ... -> the scene's usage list."""
+    return [{"label": label, "pct": pct, "reset_min": reset} for label, pct, reset in items]
+
+
+def together(usage):
+    """Mark the meters as resetting together (one shared countdown), as
+    sync.quantize_usage marks a live pair; render only obeys the mark."""
+    return [dict(m, shared_reset=True) for m in usage]
+
+
+USAGE = together(meters(("7D", 44, 3240), ("FABLE", 52, 3240)))
 
 STATE_SCENES = [
     ("working", {"state": "working", "counts": {"working": 2, "waiting": 0, "idle": 1}, "usage": USAGE}),
     ("waiting", {"state": "waiting", "counts": {"working": 1, "waiting": 1, "idle": 0},
                  "attention": "Permission needed!", "usage": USAGE}),
     ("idle", {"state": "idle", "counts": {"working": 0, "waiting": 0, "idle": 2},
-              "usage": {"session_pct": 63, "session_reset_min": 45, "week_pct": 81, "week_reset_min": 1080}}),
+              "usage": together(meters(("7D", 63, 1080), ("FABLE", 81, 1080)))}),
     ("sleep", {"state": "sleep", "counts": {"working": 0, "waiting": 0, "idle": 0},
-               "usage": {"session_pct": 0, "session_reset_min": None, "week_pct": 35, "week_reset_min": 8460}}),
+               "usage": together(meters(("7D", 35, 8460), ("FABLE", 0, 8460)))}),
     ("error", {"state": "error", "counts": {"working": 0, "waiting": 0, "idle": 1}, "usage": USAGE}),
 ]
 
 VARIANTS = [
     ("high-usage", {"state": "working", "counts": {"working": 1},
-                    "usage": {"session_pct": 93, "session_reset_min": 25, "week_pct": 77, "week_reset_min": 600}}),
+                    "usage": together(meters(("7D", 77, 600), ("FABLE", 93, 600)))}),
     ("no-usage", {"state": "working", "counts": {"working": 1}, "usage": None}),
-    ("week-only", {"state": "idle", "counts": {"idle": 1},
-                   "usage": {"session_pct": None, "week_pct": 54, "week_reset_min": 2880}}),
+    ("week-only", {"state": "idle", "counts": {"idle": 1}, "usage": meters(("7D", 54, 2880))}),
+    ("model-only", {"state": "idle", "counts": {"idle": 1}, "usage": meters(("FABLE", 100, 6600))}),
+    ("three-meters", {"state": "working", "counts": {"working": 1},
+                      "usage": meters(("5H", 91, 25), ("7D", 44, 3240), ("FABLE", 52, 3240))}),
+    ("session-and-week", {"state": "idle", "counts": {"idle": 1},
+                          "usage": meters(("5H", 63, 135), ("7D", 18, 4560))}),
     ("many-sessions", {"state": "working", "counts": {"working": 3, "waiting": 2, "idle": 12}, "usage": USAGE}),
     ("attention-default", {"state": "waiting", "counts": {"waiting": 1}, "attention": None, "usage": USAGE}),
     ("attention-question", {"state": "waiting", "counts": {"waiting": 2}, "attention": "Question for you",
-                            "usage": {"session_pct": 91, "session_reset_min": 10, "week_pct": 66}}),
+                            "usage": USAGE}),
     ("attention-generic", {"state": "waiting", "counts": {"waiting": 1}, "attention": "Needs attention",
                            "usage": None}),
     ("attention-mcp", {"state": "waiting", "counts": {"waiting": 1, "working": 2}, "attention": "MCP request!",
-                       "usage": {"week_pct": 12, "week_reset_min": 9000}}),
+                       "usage": meters(("7D", 12, 9000))}),
     ("sleep-no-usage", {"state": "sleep", "usage": None}),
 ]
 

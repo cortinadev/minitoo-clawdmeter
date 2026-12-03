@@ -14,11 +14,19 @@ tuned to keep the JPEG payload small:
 
 Layouts (y ranges in px):
 
-* normal (working / idle / sleep / error): Clawd at 4x in 8..71, session
-  counts (coloured square + number per state) in a column at x>=128, then
-  the meters. Two meters sit side by side (label + %, bar, reset countdown);
-  one meter takes a full-width row; with no usage numbers Clawd moves down
-  and a status word fills the bottom instead of empty bars.
+* normal (working / idle / sleep / error): Clawd at 4x, session counts
+  (coloured square + number per state) in a column at x>=128, then the
+  meters (at most two, see :func:`render_scene`). Two meters sit side by
+  side as 64 px columns, each with a caption line of its own (so a model
+  name such as "FABLE" fits as well as "7D"), and Clawd moves up to 4..67 to
+  make room for it. Columns hold caption (72), percentage (80), bar (96) and
+  reset countdown (112); when both meters reset together (as marked by
+  sync.quantize_usage) the countdown is drawn once instead, as a
+  "RESETS IN 2d6h" line (116), and percentage and
+  bar spread into the room it frees (82, 100). One meter takes a full-width
+  row under Clawd (8..71): label + %, reset on the right, bar below. With no
+  usage numbers Clawd moves down and a status word fills the bottom instead
+  of empty bars.
 * attention (waiting): an amber banner (0..63) with the attention message
   as large as it fits, Clawd pointing below it, session counts beside him.
   No usage numbers there: the alert owns the screen until it is answered.
@@ -43,7 +51,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw
 
-from . import animations, font
+from . import animations, font, meters as rules
 
 _NEAREST = getattr(Image, "Resampling", Image).NEAREST
 from .protocol import HEIGHT, WIDTH, encode_jpeg, encode_payload
@@ -116,25 +124,59 @@ def format_reset(minutes: Optional[float]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # scene normalisation
 # ---------------------------------------------------------------------------
-def _number(value) -> Optional[float]:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
+_number = rules.number
 
 
 class _Meter:
-    def __init__(self, label: str, pct: float, reset: Optional[str]):
+    def __init__(self, label: str, pct: float, reset_min: Optional[float], shared_reset: bool = False):
         self.label = label
         self.pct = max(0, min(999, int(round(pct))))
-        self.reset = reset
+        self.reset_min = reset_min
+        self.reset = format_reset(reset_min)
+        self.shared_reset = shared_reset
 
     @property
     def color(self) -> Color:
         return gauge_color(self.pct)
+
+
+# Meter slots on screen (the canonical order and the choice are in meters.py,
+# shared with sync.quantize_usage so the signature sees the same choice).
+MAX_METERS = rules.SHOWN
+
+
+def _meters_from(usage) -> List[_Meter]:
+    meters = []
+    for entry in usage if isinstance(usage, (list, tuple)) else ():
+        if not isinstance(entry, dict):
+            continue
+        label = rules.label(entry.get("label"))
+        pct = _number(entry.get("pct"))
+        if label and pct is not None:
+            meters.append(_Meter(label, pct, rules.reset_minutes(entry.get("reset_min")),
+                                 entry.get("shared_reset") is True))
+    return _pick_meters(meters)
+
+
+def _pick_meters(meters: List[_Meter]) -> List[_Meter]:
+    """At most MAX_METERS meters, in canonical order. With more, the fullest
+    ones win (on a tie, the one earlier in canonical order)."""
+    return [meters[i] for i in rules.pick([(m.label, m.pct) for m in meters], MAX_METERS)]
+
+
+def _shared_reset(meters: Sequence[_Meter]) -> Optional[str]:
+    """Countdown to show once for both ``meters``, or None.
+
+    Only when sync.quantize_usage marked both as resetting together (it
+    decides that once, on exact times) and they carry the same countdown;
+    nothing is judged again here on rounded values.
+    """
+    if len(meters) != 2 or not all(m.shared_reset for m in meters):
+        return None
+    a, b = (m.reset_min for m in meters)
+    if a is None or a != b:
+        return None
+    return format_reset(a)
 
 
 class _Scene:
@@ -153,13 +195,7 @@ class _Scene:
         attention = font.normalize(attention) if isinstance(attention, str) else ""
         self.attention = attention or font.normalize(DEFAULT_ATTENTION)
 
-        usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
-        self.meters: List[_Meter] = []
-        for label, pct_key, reset_key in (("5H", "session_pct", "session_reset_min"),
-                                          ("7D", "week_pct", "week_reset_min")):
-            pct = _number(usage.get(pct_key))
-            if pct is not None:
-                self.meters.append(_Meter(label, pct, format_reset(_number(usage.get(reset_key)))))
+        self.meters = _meters_from(raw.get("usage"))
 
         mode = str(raw.get("animation") or "all").strip().lower()
         self.mode = mode if mode in ANIMATION_MODES else "all"
@@ -369,25 +405,75 @@ def _draw_bar(draw: ImageDraw.ImageDraw, meter: _Meter, x0: int, x1: int, top: i
         draw.rectangle([x0, top, x0 + fill - 1, top + 7], fill=meter.color)
 
 
-def _draw_meter_column(draw: ImageDraw.ImageDraw, meter: _Meter, x0: int, top: int, width: int = 64) -> None:
-    """Label + percentage, bar, reset countdown; 46 px tall.
+def _fit_label(label: str, max_w: int) -> str:
+    """``label`` cut to ``max_w`` px at scale 1: whole words while they fit
+    ("SONNET 4.5" -> "SONNET", not a misleading "SONNET 4"), else the first
+    word cut short."""
+    if font.text_width(label, 1) <= max_w:
+        return label
+    words = label.split()
+    fit = ""
+    for word in words:
+        if font.text_width((fit + " " + word).strip(), 1) > max_w:
+            break
+        fit = (fit + " " + word).strip()
+    if fit:
+        return fit
+    cut = words[0] if words else label
+    while cut and font.text_width(cut, 1) > max_w:
+        cut = cut[:-1]
+    return cut
 
-    Every text row starts on a multiple of 8 so it spans two JPEG block rows
-    instead of three.
+
+_COLUMN_W = 64
+_COLUMNS_X = (8, 88)
+# Two-meter grid, y of (caption, percentage, bar, reset). Each meter with its
+# own countdown: every row on a multiple of 8 (caption 1 JPEG block row, text
+# 2, bar 1). One shared countdown: it becomes a small line of its own, and
+# the percentage and bar take the room it frees (the bar then straddles two
+# block rows; the payload stays about the same).
+_COLUMNS_OWN_RESET = (72, 80, 96, 112)
+_COLUMNS_SHARED_RESET = (72, 82, 100, 116)
+SHARED_RESET_PREFIX = "RESETS IN"
+
+
+def _draw_meter_column(draw: ImageDraw.ImageDraw, meter: _Meter, x0: int,
+                       rows: Tuple[int, int, int, int] = _COLUMNS_OWN_RESET,
+                       width: int = _COLUMN_W, own_reset: bool = True) -> None:
+    """Caption, percentage, bar and (``own_reset``) reset countdown.
+
+    The caption has a line of its own: next to a "100%" at scale 2 (46 px)
+    only two letters would fit in the column, too few for "FABLE".
     """
-    font.draw_text(draw, (x0, top + 7), meter.label, DIM, 1)
-    px = x0 + font.text_width(meter.label, 1) + 4
-    font.draw_text(draw, (px, top), f"{meter.pct}%", TEXT, 2)
-    _draw_bar(draw, meter, x0, x0 + width, top + 16)
-    if meter.reset:
-        font.draw_text(draw, (x0, top + 32), meter.reset, SOFT, 2)
+    cap_y, pct_y, bar_y, reset_y = rows
+    font.draw_text(draw, (x0, cap_y), _fit_label(meter.label, width), DIM, 1)
+    font.draw_text(draw, (x0, pct_y), f"{meter.pct}%", TEXT, 2)
+    _draw_bar(draw, meter, x0, x0 + width, bar_y)
+    if own_reset and meter.reset:
+        font.draw_text(draw, (x0, reset_y), meter.reset, SOFT, 2)
+
+
+def _draw_shared_reset(draw: ImageDraw.ImageDraw, reset: str, y: int) -> None:
+    """``RESETS IN 2d6h`` once, centred under both meters."""
+    prefix_w = font.text_width(SHARED_RESET_PREFIX, 1) + 5
+    x = (WIDTH - prefix_w - font.text_width(reset, 1)) // 2
+    x -= x % 2
+    font.draw_text(draw, (x, y), SHARED_RESET_PREFIX, DIM, 1)
+    font.draw_text(draw, (x + prefix_w, y), reset, SOFT, 1)
 
 
 def _draw_meter_row(draw: ImageDraw.ImageDraw, meter: _Meter, top: int, x0: int = 8, x1: int = 152) -> None:
-    """Label + percentage on the left, reset on the right, bar below; 24 px."""
-    font.draw_text(draw, (x0, top + 7), meter.label, DIM, 1)
-    px = x0 + font.text_width(meter.label, 1) + 5
-    font.draw_text(draw, (px, top), f"{meter.pct}%", TEXT, 2)
+    """Label + percentage on the left, reset on the right, bar below; 24 px.
+
+    The label gets whatever room the other two leave (a 5-letter one always
+    fits; longer ones are cut).
+    """
+    pct = f"{meter.pct}%"
+    reset_w = font.text_width(meter.reset, 2) + 6 if meter.reset else 0
+    label = _fit_label(meter.label, x1 - x0 - font.text_width(pct, 2) - 5 - reset_w)
+    font.draw_text(draw, (x0, top + 7), label, DIM, 1)
+    px = x0 + font.text_width(label, 1) + 5 if label else x0
+    font.draw_text(draw, (px, top), pct, TEXT, 2)
     if meter.reset:
         rw = font.text_width(meter.reset, 2)
         font.draw_text(draw, (x1 - rw, top), meter.reset, SOFT, 2)
@@ -450,8 +536,10 @@ def _draw_block(draw, lines, scale, pitch, box, color) -> None:
 # ---------------------------------------------------------------------------
 # layouts
 # ---------------------------------------------------------------------------
-# Normal layout grid (y): Clawd 8..71 | meters from 80 (bars at 96 or 104).
+# Normal layout grid (y). One meter: Clawd 8..71 | row from 88 (bar at 104).
+# Two meters: Clawd 4..67 | columns from 72 (see _COLUMNS_*).
 _CLAWD_ZONE_Y = (8, 72)
+_CLAWD_ZONE_Y_COLUMNS = (4, 68)
 _COUNTS_X = 128
 
 
@@ -464,12 +552,17 @@ def _normal_frame(scene: _Scene, actor: _Actor, frame: int) -> Image.Image:
     right = _COUNTS_X - 4 if items or actor.decor is not None else WIDTH
 
     if meters:
-        _place_actor(img, actor, frame, (0, _CLAWD_ZONE_Y[0], right, _CLAWD_ZONE_Y[1]))
+        zone_y = _CLAWD_ZONE_Y_COLUMNS if len(meters) == 2 else _CLAWD_ZONE_Y
+        _place_actor(img, actor, frame, (0, zone_y[0], right, zone_y[1]))
         if items:
             _draw_counts(draw, items, _COUNTS_X, 8)
         if len(meters) == 2:
-            _draw_meter_column(draw, meters[0], 8, 80)
-            _draw_meter_column(draw, meters[1], 88, 80)
+            shared = _shared_reset(meters)
+            rows = _COLUMNS_SHARED_RESET if shared else _COLUMNS_OWN_RESET
+            for meter, x0 in zip(meters, _COLUMNS_X):
+                _draw_meter_column(draw, meter, x0, rows, own_reset=not shared)
+            if shared:
+                _draw_shared_reset(draw, shared, rows[3])
         else:
             _draw_meter_row(draw, meters[0], 88)
     else:
@@ -541,8 +634,19 @@ def render_scene(scene: dict) -> Tuple[List[Image.Image], int]:
         state      "working" | "waiting" | "idle" | "sleep" | "error"
         counts     {"working": n, "waiting": n, "idle": n}
         attention  short message shown while waiting
-        usage      {"session_pct", "session_reset_min", "week_pct", "week_reset_min"}
+        usage      [{"label": "7D", "pct": 0..100, "reset_min": n | None,
+                     "shared_reset": True (optional)}, ...]
         animation  "all" (default) | "attention" | "off"
+
+    ``usage`` is the list of meters, as sync.quantize_usage leaves it: "5H"
+    is the session window, "7D" the weekly one, any other label a per-model
+    meter ("FABLE"). Entries without a drawable label or a percentage are
+    skipped; a ``reset_min`` past config.MAX_RESET_MIN counts as unknown. At
+    most :data:`MAX_METERS` are drawn, in canonical order (5H, 7D, the rest
+    as given); with more, the ones with the highest percentage are kept
+    (meters.pick). Labels too long for their slot are cut here, by whole
+    words. The two drawn meters show one shared countdown only if both are
+    marked ``shared_reset`` with the same ``reset_min``.
 
     Frames are RGB, 160x128. Animated scenes are kept under :data:`BUDGET`
     bytes of encoded payload by dropping frames if needed.

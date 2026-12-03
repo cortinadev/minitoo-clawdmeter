@@ -13,6 +13,10 @@ dependencies = [
     "Pillow>=9",
 ]
 
+[project.urls]
+Homepage = "https://github.com/cortinadev/minitoo-clawdmeter"
+Source = "https://github.com/cortinadev/minitoo-clawdmeter"
+
 [project.scripts]
 minitoo-clawdmeter = "minitoo_clawdmeter.cli:main"
 

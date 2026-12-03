@@ -36,8 +36,10 @@ one sync wait behind the running one: a sync that cannot take it knows another
 sync is already queued. `sync.retry` is held by the pending retrier.
 
 Signature: json.dumps(scene, sort_keys=True) of the scene actually sent. The
-usage part of the scene is quantised to what the screen can show (see
-quantize_usage), so ticking reset countdowns do not cause resends.
+usage meters (5H, 7D, per-model) are quantised to what the screen can show
+(see quantize_usage), so ticking reset countdowns, painted or not, do not
+cause resends, but a visible change does (as does a percentage of a meter
+that is not painted: it decides which meters are).
 
 Imports of usage (urllib), render (Pillow) and the device layer are lazy:
 the hook path must stay stdlib-light.
@@ -48,6 +50,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -98,34 +101,70 @@ def _ceil_to(value: int, step: int) -> int:
     return -(-int(value) // step) * step
 
 
-def quantize_usage(usage: dict | None) -> dict | None:
-    """Round usage to what the screen can display.
+def _quantize_reset(minutes) -> int | None:
+    """Reset countdown rounded UP to the step the screen shows for it: 5 min
+    below 1 h ("45m"), 15 min below 5 h ("2h15"), whole hours below a day
+    ("18h"), 6 h above ("3d6h"). Rounding up means the screen never promises
+    a reset sooner than the real one."""
+    if minutes is None:
+        return None
+    value = max(0, math.ceil(minutes))  # exact minutes may be fractional
+    if value < 60:
+        return _ceil_to(value, 5)
+    if value < 5 * 60:
+        return _ceil_to(value, 15)
+    if value < 24 * 60:
+        return _ceil_to(value, 60)
+    return _ceil_to(value, 6 * 60)
 
-    pct -> int 0..100. session reset (<= 5 h) -> minutes rounded UP to 5 min
-    below 1 h ("45m") and to 15 min above ("2h15"). week reset -> rounded UP
-    to whole hours below 24 h ("18h") and to 6 h above ("3d6h"). Rounding up
-    means the screen never promises a reset sooner than the real one.
+
+def quantize_usage(usage: list | None) -> list | None:
+    """Reduce the meters (usage.get_usage()) to what the screen will show.
+
+    The scene, and so the signature, changes only when the picture would:
+
+    * labels as drawn (meters.label); a meter without a drawable label or a
+      percentage is dropped;
+    * pct -> the whole 0..100 shown;
+    * the painted meters are chosen here exactly as render chooses them
+      (meters.pick, on those whole percentages); the others stay in the list
+      with their pct, which decides what is painted, but with reset_min None,
+      so their countdowns ticking cannot cause resends;
+    * the one decision about a shared countdown: if both painted meters reset
+      at most config.SAME_RESET_MIN apart, judged on the exact minutes given
+      (never on rounded ones, which would flap around the threshold), both
+      get the later reset and ``"shared_reset": True``; render obeys that
+      mark and does not judge again;
+    * reset_min -> rounded up, see _quantize_reset; a countdown past
+      config.MAX_RESET_MIN is unknown (None).
+
+    None if no meter is left.
     """
-    if not usage:
+    if not isinstance(usage, list):
         return None
-    out: dict = {}
-    for key in ("session_pct", "week_pct"):
-        value = usage.get(key)
-        out[key] = None if value is None else int(max(0, min(100, round(float(value)))))
-    value = usage.get("session_reset_min")
-    if value is None:
-        out["session_reset_min"] = None
-    else:
-        value = max(0, int(value))
-        out["session_reset_min"] = _ceil_to(value, 5) if value < 60 else _ceil_to(value, 15)
-    value = usage.get("week_reset_min")
-    if value is None:
-        out["week_reset_min"] = None
-    else:
-        value = max(0, int(value))
-        out["week_reset_min"] = _ceil_to(value, 60) if value < 24 * 60 else _ceil_to(value, 6 * 60)
-    if all(v is None for v in out.values()):
+    from . import meters as rules  # lazy: the hook path never quantizes
+
+    out = []
+    for meter in usage:
+        if not isinstance(meter, dict):
+            continue
+        label, pct = rules.label(meter.get("label")), rules.number(meter.get("pct"))
+        if label and pct is not None:
+            out.append({"label": label, "pct": rules.display_pct(pct),
+                        "reset_min": rules.reset_minutes(meter.get("reset_min"))})
+    if not out:
         return None
+    painted = rules.pick([(m["label"], m["pct"]) for m in out])
+    for i, meter in enumerate(out):
+        if i not in painted:
+            meter["reset_min"] = None
+    if len(painted) == 2:
+        a, b = (out[i] for i in painted)
+        if rules.same_reset(a["reset_min"], b["reset_min"]):
+            a["reset_min"] = b["reset_min"] = max(a["reset_min"], b["reset_min"])
+            a["shared_reset"] = b["shared_reset"] = True
+    for meter in out:
+        meter["reset_min"] = _quantize_reset(meter["reset_min"])
     return out
 
 

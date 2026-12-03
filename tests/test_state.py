@@ -299,47 +299,83 @@ class AggregateTest(TempConfigCase):
 # ---------------------------------------------------------------------------
 # scene + signature
 # ---------------------------------------------------------------------------
+def _meters(*items):
+    return [{"label": label, "pct": pct, "reset_min": reset} for label, pct, reset in items]
+
+
 class SceneTest(TempConfigCase):
     def test_quantize_usage(self):
-        q = sync.quantize_usage({"session_pct": 41.6, "session_reset_min": 131,
-                                 "week_pct": 0.4, "week_reset_min": 3000})
-        self.assertEqual(q, {"session_pct": 42, "session_reset_min": 135, "week_pct": 0, "week_reset_min": 3240})
-        self.assertEqual(sync.quantize_usage({"session_reset_min": 41})["session_reset_min"], 45)
-        self.assertEqual(sync.quantize_usage({"session_reset_min": 45})["session_reset_min"], 45)
-        self.assertEqual(sync.quantize_usage({"session_reset_min": 59})["session_reset_min"], 60)
-        self.assertEqual(sync.quantize_usage({"session_reset_min": 60})["session_reset_min"], 60)
-        self.assertEqual(sync.quantize_usage({"session_reset_min": 61})["session_reset_min"], 75)
-        self.assertEqual(sync.quantize_usage({"week_reset_min": 61})["week_reset_min"], 120)
-        self.assertEqual(sync.quantize_usage({"week_reset_min": 1439})["week_reset_min"], 1440)
-        self.assertEqual(sync.quantize_usage({"week_reset_min": 1441})["week_reset_min"], 1800)
-        self.assertEqual(sync.quantize_usage({"session_pct": 130})["session_pct"], 100)
-        self.assertIsNone(sync.quantize_usage(None))
-        self.assertIsNone(sync.quantize_usage({"session_pct": None, "week_pct": None}))
+        q = sync.quantize_usage(_meters(("5H", 41.6, 131), ("7D", 0.4, 3000), ("FABLE", 51.3, 3081)))
+        # 7D is not painted (5H and FABLE are fuller): its countdown is dropped
+        self.assertEqual(q, _meters(("5H", 42, 135), ("7D", 0, None), ("FABLE", 51, 3240)))
+
+        def reset(minutes):
+            return sync.quantize_usage(_meters(("7D", 1, minutes)))[0]["reset_min"]
+
+        # 5 min below 1 h, 15 min below 5 h, hours below a day, 6 h above; always up
+        for minutes, expected in ((0, 0), (41, 45), (45, 45), (59, 60), (60, 60), (61, 75), (299, 300),
+                                  (300, 300), (301, 360), (1439, 1440), (1441, 1800), (3000, 3240),
+                                  (-5, 0), (None, None)):
+            self.assertEqual(reset(minutes), expected, minutes)
+        self.assertEqual(sync.quantize_usage(_meters(("FABLE", 130, None)))[0]["pct"], 100)
+        self.assertEqual(sync.quantize_usage(_meters(("FABLE", -4, None)))[0]["pct"], 0)
+        # meters without a label or percentage are dropped; nothing left -> None
+        self.assertEqual(sync.quantize_usage(_meters(("", 5, 10), ("7D", None, 10), ("FABLE", 5, None))),
+                         _meters(("FABLE", 5, None)))
+        for empty in (None, [], {}, _meters(("7D", None, 30)), ["junk"]):
+            self.assertIsNone(sync.quantize_usage(empty), empty)
+
+    def test_resets_that_coincide_round_alike(self):
+        """The two painted meters, if <= SAME_RESET_MIN apart, are rounded
+        from the latest and marked shared_reset, so a rounding step can never
+        split them (render shows them once)."""
+        def resets(*minutes):
+            usage = [{"label": "M%d" % i, "pct": 1, "reset_min": m} for i, m in enumerate(minutes)]
+            return [m["reset_min"] for m in sync.quantize_usage(usage)]
+
+        def shared(*minutes):
+            usage = [{"label": "M%d" % i, "pct": 1, "reset_min": m} for i, m in enumerate(minutes)]
+            return [m.get("shared_reset", False) for m in sync.quantize_usage(usage)]
+
+        self.assertEqual(resets(3239, 3241), [3600, 3600])    # would be 3240 / 3600 one by one
+        self.assertEqual(shared(3239, 3241), [True, True])
+        self.assertEqual(resets(30, 34), [35, 35])
+        self.assertEqual(resets(30, 36), [30, 40])            # 6 min apart: their own
+        self.assertEqual(shared(30, 36), [False, False])
+        self.assertEqual(resets(29, 35), [30, 35])            # 6 min apart, 5 once rounded: still their own
+        self.assertEqual(shared(29, 35), [False, False])
+        # all tied at 1%: M0 and M1 are painted (order given); M2 is not, so no countdown
+        self.assertEqual(resets(130, 3081, 3083), [135, 3240, None])
+        self.assertEqual(resets(None, 3081), [None, 3240])
 
     def test_signature_ignores_invisible_changes(self):
         cfg = config.load()
         self.event("a", "UserPromptSubmit")
-        s1 = sync.build_scene(cfg, {"session_pct": 30.2, "session_reset_min": 134,
-                                    "week_pct": 50.4, "week_reset_min": 4000})
-        s2 = sync.build_scene(cfg, {"session_pct": 29.9, "session_reset_min": 121,
-                                    "week_pct": 49.6, "week_reset_min": 3970})
+        s1 = sync.build_scene(cfg, _meters(("7D", 43.8, 3081), ("FABLE", 51.3, 3081)))
+        # same percentages once rounded; the resets still reset together and
+        # fall in the same 6 h step (resets an hour apart would each show
+        # their own countdown: a visible change)
+        s2 = sync.build_scene(cfg, _meters(("7D", 44.4, 3060), ("FABLE", 50.6, 3056)))
         self.assertEqual(sync.signature(s1), sync.signature(s2))
-        s3 = sync.build_scene(cfg, {"session_pct": 31.0, "session_reset_min": 121,
-                                    "week_pct": 49.6, "week_reset_min": 3970})
+        # a visible change of the per-model meter alone is a new signature...
+        s3 = sync.build_scene(cfg, _meters(("7D", 43.8, 3081), ("FABLE", 52.6, 3081)))
         self.assertNotEqual(sync.signature(s1), sync.signature(s3))
+        # ...and so is a new meter, or one going away
+        s4 = sync.build_scene(cfg, _meters(("5H", 3, 200), ("7D", 43.8, 3081), ("FABLE", 51.3, 3081)))
+        s5 = sync.build_scene(cfg, _meters(("7D", 43.8, 3081)))
+        self.assertEqual(len({sync.signature(s) for s in (s1, s4, s5)}), 3)
 
     def test_scene_shape_matches_render_contract(self):
         os.environ["MINITOO_ANIMATION"] = "attention"
         self.event("a", "Notification", notification_type="permission_prompt")
-        scene = sync.build_scene(config.load(), {"session_pct": 10, "session_reset_min": 30,
-                                                 "week_pct": None, "week_reset_min": None})
+        scene = sync.build_scene(config.load(), _meters(("7D", 10, 30), ("FABLE", 20, None)))
         self.assertEqual(set(scene), {"state", "counts", "attention", "usage", "animation"})
         self.assertEqual(scene["state"], "waiting")
         self.assertEqual(scene["animation"], "attention")
-        self.assertEqual(set(scene["usage"]), {"session_pct", "session_reset_min", "week_pct", "week_reset_min"})
+        self.assertEqual([set(m) for m in scene["usage"]], [{"label", "pct", "reset_min"}] * 2)
         # animation is part of the signature
         os.environ["MINITOO_ANIMATION"] = "off"
-        scene2 = sync.build_scene(config.load(), {"session_pct": 10, "session_reset_min": 30})
+        scene2 = sync.build_scene(config.load(), _meters(("7D", 10, 30), ("FABLE", 20, None)))
         self.assertNotEqual(sync.signature(scene), sync.signature(scene2))
 
 
@@ -450,15 +486,15 @@ class SyncTest(TempConfigCase):
         def fetch():
             calls.append(1)
             reset = time.time() + 3 * 3600 + 100
-            return {"anthropic-ratelimit-unified-7d-utilization": "0.42",
-                    "anthropic-ratelimit-unified-7d-reset": str(int(reset))}
+            return [{"label": "7D", "pct": 42.2, "reset_at": reset},
+                    {"label": "FABLE", "pct": 51.3, "reset_at": reset}], "test"
 
         self.event("a", "Stop")
         r = sync.run_sync(debounce=0, renderer=self.h.renderer, device_factory=self.h.device_factory,
                           usage_fetch=fetch)
         self.assertEqual(r["action"], "sent")
-        self.assertEqual(r["scene"]["usage"], {"session_pct": None, "session_reset_min": None,
-                                               "week_pct": 42, "week_reset_min": 240})
+        self.assertEqual(r["scene"]["usage"], [{"label": "7D", "pct": 42, "reset_min": 195, "shared_reset": True},
+                                               {"label": "FABLE", "pct": 51, "reset_min": 195, "shared_reset": True}])
         sync.run_sync(debounce=0, renderer=self.h.renderer, device_factory=self.h.device_factory,
                       usage_fetch=fetch)
         self.assertEqual(len(calls), 1)  # cached within usage_ttl
