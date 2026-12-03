@@ -5,4 +5,4 @@ tool call, so anything heavy (Pillow, the device layer) must be imported lazily
 by the modules that need it.
 """
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"  # the only place the version is written (pyproject reads it)

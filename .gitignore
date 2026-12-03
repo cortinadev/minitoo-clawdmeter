@@ -8,9 +8,12 @@ preview*.gif
 test.png
 .venv/
 .DS_Store
-# native helper build output (tools/build_native.sh)
+# native helper built inside the clone by older versions (setup now builds it
+# into ~/.config/minitoo-clawdmeter/bin)
 minitoo_clawdmeter/bin/
 tools/minitoo_send
-# local-only Clawd animation data (tools/build_animations.py) and its previews
+# local-only Clawd animation data: tools/build_animations.py now writes it to
+# ~/.config/minitoo-clawdmeter; older versions (and --package) wrote it here.
+# Its previews too.
 minitoo_clawdmeter/clawd_animations.json
 previews/local/

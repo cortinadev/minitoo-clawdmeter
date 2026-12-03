@@ -20,6 +20,8 @@ sys.path.insert(0, ROOT)
 from minitoo_clawdmeter import config, state, sync  # noqa: E402
 from minitoo_clawdmeter.transport import TransportError  # noqa: E402
 
+POSIX_ONLY = unittest.skipIf(sys.platform == "win32", "POSIX only; Windows is simulated in test_windows.py")
+
 
 class TempConfigCase(unittest.TestCase):
     def setUp(self):
@@ -755,6 +757,7 @@ class OwnerPidTest(TempConfigCase):
         if pid:
             self.assertTrue(state.pid_alive(pid))
 
+    @POSIX_ONLY  # pid 1 (launchd/init) and EPERM
     def test_pid_alive(self):
         self.assertTrue(state.pid_alive(os.getpid()))
         self.assertTrue(state.pid_alive(1))  # exists, not ours (EPERM)
@@ -1002,6 +1005,7 @@ class DeadlineTest(TempConfigCase):
         os.environ["MINITOO_MAC"] = "AA-BB-CC-DD-EE-FF"
         os.environ["MINITOO_USAGE"] = "0"
 
+    @POSIX_ONLY  # SIGALRM cuts sleep(10) short; a Windows deadline lands after it
     def test_deadline_records_the_failure_and_schedules_a_retry(self):
         class Hung(FakeDevice):
             def show_frames(self, frames, frame_ms=500):

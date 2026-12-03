@@ -31,12 +31,12 @@ class MiniToo:
 
     @classmethod
     def from_config(cls, cfg: Optional[dict] = None) -> "MiniToo":
-        if cfg is None:
-            from .config import load as load_config
+        from .config import default_transport, load as load_config
 
+        if cfg is None:
             cfg = load_config()
         transport = make_transport(
-            transport=cfg.get("transport") or "macos",
+            transport=cfg.get("transport") or default_transport(),
             mac=cfg.get("mac"),
             channel=cfg.get("channel") or 1,
         )

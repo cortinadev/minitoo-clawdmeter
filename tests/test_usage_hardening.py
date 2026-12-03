@@ -156,6 +156,7 @@ class TokenTest(TempDirCase):
                               (42, None)):
             self.assertEqual(usage._usable_token(raw), expected, repr(raw))
 
+    @unittest.skipIf(sys.platform == "win32", "no Keychain on Windows (see test_windows.py)")
     def test_token_sources_are_checked(self):
         creds = os.path.join(self.tmp, "creds.json")
 

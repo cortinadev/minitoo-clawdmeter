@@ -1,14 +1,16 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]  # 77: SPDX `license` string + `license-files` (PEP 639)
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "minitoo-clawdmeter"
-version = "0.1.0"
+# The version lives in minitoo_clawdmeter/__init__.py (__version__), read below.
+dynamic = ["version"]
 description = "Claude Code sessions & usage on a Divoom MiniToo (160x128 display)"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "Pillow>=9",
 ]
@@ -22,3 +24,17 @@ minitoo-clawdmeter = "minitoo_clawdmeter.cli:main"
 
 [tool.setuptools]
 packages = ["minitoo_clawdmeter"]
+
+[tool.setuptools.dynamic]
+version = { attr = "minitoo_clawdmeter.__version__" }
+
+# The Swift source of the macOS Bluetooth helper travels with the package so
+# `minitoo-clawdmeter setup` can compile it after a pipx/pip install (the
+# binary goes to ~/.config/minitoo-clawdmeter/bin, never into site-packages).
+[tool.setuptools.package-data]
+minitoo_clawdmeter = ["minitoo_send.swift"]
+
+# Never ship local build output or the local Clawd animation file (Anthropic's
+# artwork, see README), even when building from a working clone.
+[tool.setuptools.exclude-package-data]
+minitoo_clawdmeter = ["bin/*", "clawd_animations.json"]

@@ -2,8 +2,8 @@
 
 Run with ``python3 -m pytest tests/test_render.py`` or directly with
 ``python3 tests/test_render.py``. Every check runs with the static fallback
-sprites (what a fresh clone has) and, when the git-ignored local animation
-file exists, with it too.
+sprites (what a fresh install has) and, when a local animation file exists
+(config folder, or the git-ignored one inside a clone), with it too.
 """
 
 import contextlib
@@ -51,8 +51,9 @@ def source(path):
 def modes():
     """(name, path) pairs to test: always the fallback, the file if present."""
     out = [("static", "")]
-    if os.path.exists(animations.DEFAULT_PATH):
-        out.append(("file", animations.DEFAULT_PATH))
+    local = animations.local_file()
+    if local:
+        out.append(("file", local))
     return out
 
 
@@ -378,6 +379,45 @@ def test_broken_animation_file_falls_back():
                 check_frames(*render.render_scene({"state": state}))
 
 
+def test_local_file_lookup_order():
+    """Config folder first (where tools/build_animations.py writes, visible to a
+    pipx install), then next to the package (older builds inside a clone);
+    MINITOO_CLAWDMETER_ANIMATIONS=off still forces the bundled sprites."""
+    valid = {"version": 1, "stage": [55, 37], "animations": {"blink": {
+        "w": 1, "h": 1, "ox": 0, "oy": 0, "holds": [100], "palette": [[0, 0, 0], [255, 0, 0]],
+        "frames": ["AQ=="]}}}
+    saved = {k: os.environ.get(k) for k in ("MINITOO_CONFIG_DIR", animations.ENV_VAR)}
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_dir = os.path.join(tmp, "cfg")
+        package_file = os.path.join(tmp, "pkg", animations.FILE_NAME)
+        os.makedirs(os.path.dirname(package_file))
+        os.environ["MINITOO_CONFIG_DIR"] = cfg_dir
+        os.environ.pop(animations.ENV_VAR, None)
+        try:
+            with mock.patch.object(animations, "PACKAGE_PATH", package_file):
+                animations.use_file()
+                user_file = os.path.join(cfg_dir, animations.FILE_NAME)
+                assert animations.search_paths() == [user_file, package_file]
+                assert animations.local_file() is None and not animations.available()
+                with open(package_file, "w") as fh:
+                    json.dump(valid, fh)
+                assert animations.local_file() == package_file and animations.available()
+                os.makedirs(cfg_dir)
+                with open(user_file, "w") as fh:
+                    json.dump(valid, fh)
+                assert animations.local_file() == user_file
+                assert animations._configured_path() == user_file  # noqa: SLF001
+                os.environ[animations.ENV_VAR] = "off"
+                assert animations._configured_path() is None and not animations.available()  # noqa: SLF001
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            animations.use_file()
+
+
 def test_environment_variable_disables_file():
     old = os.environ.get(animations.ENV_VAR)
     os.environ[animations.ENV_VAR] = "off"
@@ -394,10 +434,11 @@ def test_environment_variable_disables_file():
 
 
 def test_file_clips_when_available():
-    if not os.path.exists(animations.DEFAULT_PATH):
+    local = animations.local_file()
+    if not local:
         print("SKIP file clips (no local clawd_animations.json)")
         return
-    with source(animations.DEFAULT_PATH):
+    with source(local):
         assert animations.available()
         frames, ms = render.render_scene({"state": "working", "usage": USAGE, "counts": {"working": 1}})
         assert len(frames) >= 2 and ms < 200  # the typing loop

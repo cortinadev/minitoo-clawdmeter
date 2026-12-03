@@ -26,7 +26,7 @@ import json
 import os
 import time
 
-from . import config
+from . import config, oscompat
 
 SESSION_STATES = ("working", "waiting", "idle")
 
@@ -87,6 +87,10 @@ _MAX_ID = 100
 # for the Claude Code process, and the names accepted as Claude Code itself.
 _WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "env", "timeout", "nice",
                        "nohup", "caffeinate"})
+# Windows only (names without .exe): Claude Code runs hooks through Git Bash
+# (whose bin\bash.exe starts usr\bin\bash.exe) or cmd; a venv's python.exe
+# and the py launcher start the real interpreter as a child process.
+_WINDOWS_WRAPPERS = frozenset({"cmd", "powershell", "pwsh", "python", "pythonw", "py"})
 _CLAUDE_NAMES = frozenset({"claude", "claude-code", "node", "bun"})
 
 
@@ -98,15 +102,14 @@ def write_json_atomic(path: str, data: object) -> None:
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     tmp = os.path.join(directory, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
-    with open(tmp, "w") as fh:
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, separators=(",", ":"))
-    os.replace(tmp, path)
+    oscompat.replace_file(tmp, path)
 
 
 def read_json(path: str) -> object:
     try:
-        with open(path) as fh:
-            return json.load(fh)
+        return json.loads(oscompat.read_text(path))
     except (OSError, ValueError):
         return None
 
@@ -165,7 +168,15 @@ def find_owner_pid(start: int | None = None, lookup=None) -> int:
     other ancestor only if it is named like Claude Code (`claude`, or `node`/
     `bun` running it). Anything else -> 0, and the session then relies on
     `stale_hours` alone: a wrong PID must never make a live session vanish.
+
+    On Windows the ancestry comes from one process snapshot (no `ps` there)
+    and a few more names count as wrappers (_WINDOWS_WRAPPERS).
     """
+    wrappers = _WRAPPERS
+    if oscompat.is_windows():
+        wrappers = _WRAPPERS | _WINDOWS_WRAPPERS
+        if lookup is None:
+            lookup = oscompat.process_table().get
     lookup = lookup or _ps_entry
     pid = os.getppid() if start is None else start
     for _ in range(6):
@@ -176,7 +187,7 @@ def find_owner_pid(start: int | None = None, lookup=None) -> int:
             return 0
         ppid, name = entry
         name = name.lower().lstrip("-")
-        if name in _WRAPPERS:
+        if name in wrappers:
             pid = ppid
             continue
         return pid if name in _CLAUDE_NAMES else 0
@@ -184,13 +195,8 @@ def find_owner_pid(start: int | None = None, lookup=None) -> int:
 
 
 def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except (OSError, ValueError, OverflowError):
-        return True  # exists but not ours (EPERM), or unknown: assume alive
-    return True
+    """False only if process `pid` is known to have exited (see oscompat.pid_alive)."""
+    return oscompat.pid_alive(pid)
 
 
 def attention_message(payload: dict) -> str:
@@ -237,7 +243,7 @@ def apply_event(payload: dict, now: float | None = None) -> bool:
     if new_state is None:  # SessionEnd
         _touch(tombstone_path(sid), now)
         try:
-            os.unlink(path)
+            oscompat.remove_file(path)  # Windows: retried while a sync is reading it
             return True
         except FileNotFoundError:
             return False

@@ -3,14 +3,20 @@
 
 The Clawd art is Anthropic's and Clawdmeter ships without a licence, so no
 animation data derived from it is committed to this repository. This tool
-converts a copy you already have on disk into a local data file that git
-ignores; the renderer uses it when present and otherwise falls back to the
-small static sprites bundled in minitoo_clawdmeter/creatures.py.
+converts a copy you already have on disk into a local data file, outside
+the repository and the installed package; the renderer uses it when present
+and otherwise falls back to the small static sprites bundled in
+minitoo_clawdmeter/creatures.py.
 
 Usage:
     python3 tools/build_animations.py /path/to/firmware/src/splash_animations.h [-o OUT]
 
-Default output: minitoo_clawdmeter/clawd_animations.json (git-ignored).
+Default output: clawd_animations.json in the config folder
+(~/.config/minitoo-clawdmeter, %APPDATA%\\minitoo-clawdmeter on Windows,
+$MINITOO_CONFIG_DIR when set), the first place the renderer looks,
+so a pipx install sees it too. A file that an older version of this tool wrote
+inside a clone (minitoo_clawdmeter/clawd_animations.json, git-ignored) is
+still used when the config folder has none; ``--package`` writes there again.
 
 Input format understood (current Clawdmeter firmware): per animation a
 ``static const uint16_t splash_<id>_palette[16]`` (RGB565, index 0 =
@@ -38,8 +44,18 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_OUT = os.path.join(ROOT, "minitoo_clawdmeter", "clawd_animations.json")
+sys.path.insert(0, ROOT)
+
+from minitoo_clawdmeter import config  # noqa: E402  (stdlib only, no Pillow)
+
+FILE_NAME = "clawd_animations.json"  # == animations.FILE_NAME (that module needs Pillow)
+PACKAGE_OUT = os.path.join(ROOT, "minitoo_clawdmeter", FILE_NAME)
 STAGE = (55, 37)
+
+
+def default_output() -> str:
+    """The config folder: where the renderer looks first (animations.user_path)."""
+    return os.path.join(config.config_dir(), FILE_NAME)
 
 _ARRAY_RE = re.compile(
     r"static\s+const\s+uint(?:8|16)_t\s+(splash_\w+?)_(palette|frames|holds)\s*\[[^\]]*\]\s*=\s*\{(.*?)\};",
@@ -105,15 +121,20 @@ def parse(text: str) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("header", help="path to a local splash_animations.h")
-    ap.add_argument("-o", "--output", default=DEFAULT_OUT)
+    where = ap.add_mutually_exclusive_group()
+    where.add_argument("-o", "--output", help="output file (default: %s)" % default_output())
+    where.add_argument("--package", action="store_true",
+                       help="write %s (git-ignored; only for a clone, as older versions did)" % PACKAGE_OUT)
     args = ap.parse_args(argv)
+    if not args.output:
+        args.output = PACKAGE_OUT if args.package else default_output()
 
     if not os.path.exists(args.header):
         sys.exit(f"not found: {args.header}")
     with open(args.header, encoding="utf-8", errors="replace") as fh:
         data = parse(fh.read())
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    with open(args.output, "w") as fh:
+    with open(args.output, "w", encoding="utf-8") as fh:
         json.dump(data, fh, separators=(",", ":"))
     names = ", ".join(sorted(data["animations"]))
     print(f"wrote {args.output} ({len(data['animations'])} animations: {names})")

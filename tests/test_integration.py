@@ -29,6 +29,7 @@ sys.path.insert(0, ROOT)
 from minitoo_clawdmeter import config, hooks, state, sync  # noqa: E402
 
 LAUNCHER = os.path.join(ROOT, "minitoo-clawdmeter")
+POSIX_ONLY = unittest.skipIf(sys.platform == "win32", "POSIX only; Windows is simulated in test_windows.py")
 
 try:
     import PIL  # noqa: F401
@@ -325,6 +326,7 @@ class InterleavingTest(IsolatedCase):
 
 
 @unittest.skipUnless(HAVE_PIL, "the device layer encodes frames with Pillow")
+@POSIX_ONLY  # a shell-script helper and SIGALRM
 class DeadlineKillsHelperTest(IsolatedCase):
     """F6: when the sync's SIGALRM deadline fires during a send, the native
     helper is killed (not orphaned) and the failure is recorded. Uses the real
@@ -465,6 +467,7 @@ class HookProcessTest(IsolatedCase):
             os.chmod(ro, 0o755)
         self.assertEqual((out.returncode, out.stdout, out.stderr), (0, b"", b""))
 
+    @POSIX_ONLY  # /bin/sh
     def test_generated_command_works_through_sh_with_minimal_path(self):
         """The exact string install-hooks writes, run as Claude Code does:
         `sh -c <command>`, minimal PATH, unrelated cwd, event on stdin. The

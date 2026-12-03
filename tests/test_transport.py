@@ -39,7 +39,7 @@ FAST = dict(
 
 ACK = bytes.fromhex("010700048b550001ec0002")
 SHOWN = bytes.fromhex("01090004bd5513010500380102")
-KEEPALIVE = bytes.fromhex("010d0004f7554e6f620232bd4400b10302")
+KEEPALIVE = bytes.fromhex("010d0004f75511223302445566773b0302")  # synthetic payload, 0x02 inside
 
 
 def volume_frame(level: int) -> bytes:
@@ -115,6 +115,7 @@ class ResultLineTest(unittest.TestCase):
         self.assertEqual(fields["response"], "01060004095508700002")  # digits only, still a str
 
 
+@unittest.skipIf(sys.platform == "win32", "the fake helper is a #! script")
 class MacSwiftTransportTest(FakeHelperMixin, unittest.TestCase):
     def test_success_and_job_file(self):
         self.plan({"result": OK_ANIM, "rx": [ACK.hex(), SHOWN.hex()]})

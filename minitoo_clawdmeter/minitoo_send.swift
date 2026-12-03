@@ -50,6 +50,13 @@
 //     --response-timeout S  how long to wait for it (default 3)
 //     --listen S            keep the channel open S seconds printing RX frames
 //     --keepalives 1        also print keepalive frames as RX lines
+//     --capture 1           capture mode (also env MINITOO_SEND_CAPTURE=1), for
+//                           `minitoo-clawdmeter listen`: print RX lines from the
+//                           moment the channel opens (the probe answer too),
+//                           print bytes that do not form a frame as RX lines
+//                           as well, and end --listen early with code 5
+//                           (closed-during-listen) if the device closes the
+//                           channel. Sends nothing extra.
 //     --linger S            pause before closing (default 0.3)
 //     --close-wait S        max wait for the close to be confirmed (default 2)
 //     --close-linger S      pause after the close before exiting (default 0.15)
@@ -140,7 +147,7 @@ func finish(_ code: Int32, _ error: String? = nil) -> Never {
 func usage() -> Never {
     log("usage: minitoo_send ADDR JOB|-|none [--channel N] [--attempts N] [--open-timeout S] "
         + "[--gap S] [--ack-timeout S] [--final-timeout S] [--expect HEX] [--response-timeout S] "
-        + "[--listen S] [--linger S] [--timeout S]")
+        + "[--listen S] [--keepalives 1] [--capture 1] [--linger S] [--timeout S]")
     setStage("args")
     finish(64, "usage")
 }
@@ -189,6 +196,8 @@ let linger = optDouble("linger", 0.3)
 let closeWait = optDouble("close-wait", 2.0)
 let closeLinger = optDouble("close-linger", 0.15)
 let printKeepalives = optDouble("keepalives", 0) > 0
+let captureMode = optDouble("capture", 0) > 0
+    || ProcessInfo.processInfo.environment["MINITOO_SEND_CAPTURE"] == "1"
 let globalTimeout = optDouble("timeout", 45) + listenSeconds
 var expectCmd: UInt8? = nil
 if let e = opts["expect"] {
@@ -260,9 +269,24 @@ final class Link: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var openStatus: IOReturn = -1
     var closed = false
     var keepalives = 0
-    var echo = false             // print frames as RX lines (off while probing)
+    var echo = false             // print frames as RX lines (off while probing, unless --capture)
     var frames: [[UInt8]] = []   // every non-keepalive frame received, in order
     private var buffer: [UInt8] = []
+    private var dropped: [UInt8] = []   // capture mode: bytes the framer threw away
+
+    /// Drop `n` bytes from the front of the buffer (kept for reporting in
+    /// capture mode, so nothing the device sends goes unseen).
+    private func discard(_ n: Int) {
+        if captureMode { dropped += buffer[0..<n] }
+        buffer.removeFirst(n)
+    }
+
+    /// Capture mode: print the discarded bytes collected so far as one RX line.
+    private func flushDropped() {
+        guard !dropped.isEmpty else { return }
+        if echo { emit("RX " + hex(dropped)) }
+        dropped.removeAll()
+    }
 
     func rfcommChannelOpenComplete(_ ch: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
         openStatus = error
@@ -278,14 +302,19 @@ final class Link: NSObject, IOBluetoothRFCOMMChannelDelegate {
         buffer += [UInt8](UnsafeRawBufferPointer(start: ptr, count: length))
         // Split on the length field: payloads may contain 0x02 bytes.
         while true {
-            guard let start = buffer.firstIndex(of: 0x01) else { buffer.removeAll(); return }
-            if start > 0 { buffer.removeFirst(start) }
-            if buffer.count < 3 { return }
+            guard let start = buffer.firstIndex(of: 0x01) else {
+                discard(buffer.count)
+                flushDropped()
+                return
+            }
+            if start > 0 { discard(start) }
+            if buffer.count < 3 { flushDropped(); return }
             let len = Int(buffer[1]) | (Int(buffer[2]) << 8)
             let total = len + 4
-            if len < 3 || total > 4096 { buffer.removeFirst(); continue }
-            if buffer.count < total { return }
-            if buffer[total - 1] != 0x02 { buffer.removeFirst(); continue }
+            if len < 3 || total > 4096 { discard(1); continue }
+            if buffer.count < total { flushDropped(); return }
+            if buffer[total - 1] != 0x02 { discard(1); continue }
+            flushDropped()
             let frame = Array(buffer[0..<total])
             buffer.removeFirst(total)
             if frame.count >= 9 && frame[3] == 0x04 && frame[4] == RESP_KEEPALIVE {
@@ -363,6 +392,7 @@ let openStart = Date()
 for attempt in 1...attempts {
     setField("attempts", "\(attempt)")
     let candidate = Link()
+    candidate.echo = captureMode   // capture mode prints the probe answer too
     keep.append(candidate)
     var ch: IOBluetoothRFCOMMChannel? = nil
     let r = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: candidate)
@@ -476,7 +506,19 @@ if let cmd = expectCmd {
 
 if listenSeconds > 0 {
     setStage("listen")
-    pump(listenSeconds)
+    if captureMode {
+        // Stop as soon as the device closes the channel, so the caller learns
+        // when it happened (and can reconnect) instead of listening to nothing.
+        let listenStart = Date()
+        if waitUntil(listenSeconds, { rx.closed || !rf.isOpen() }) {
+            setField("listen_ms", "\(msSince(listenStart))")
+            setField("keepalives", "\(rx.keepalives)")
+            log("channel closed by the device after \(msSince(listenStart)) ms of listening")
+            finish(5, "closed-during-listen")
+        }
+    } else {
+        pump(listenSeconds)
+    }
 } else if linger > 0 {
     pump(linger)
 }

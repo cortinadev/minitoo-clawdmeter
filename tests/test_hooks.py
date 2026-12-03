@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -23,6 +24,7 @@ sys.path.insert(0, ROOT)
 from minitoo_clawdmeter import config, hooks, state, sync  # noqa: E402
 
 LAUNCHER = os.path.join(ROOT, "minitoo-clawdmeter")
+POSIX_ONLY = unittest.skipIf(sys.platform == "win32", "POSIX only; Windows is simulated in test_windows.py")
 
 try:
     import PIL  # noqa: F401
@@ -144,14 +146,16 @@ class InstallTest(EnvCase):
             self.assertFalse(hooks.is_ours({"type": "command", "command": cmd}), cmd)
         self.assertFalse(hooks.is_ours({"type": "http", "url": "http://x/minitoo-clawdmeter hook"}))
 
+    @POSIX_ONLY  # the Windows command is quoted differently
     def test_command_is_quoted_for_paths_with_spaces(self):
         cmd = hooks.hook_command()
         argv = shlex.split(cmd)
         self.assertEqual(argv[1:], [LAUNCHER, "hook"])
         # the interpreter is the one running the install (possibly via a stable alias)
         self.assertEqual(os.path.realpath(argv[0]), os.path.realpath(sys.executable))
-        self.assertIn(" ", ROOT, "this repo path has spaces; the quoting is what is under test")
         self.assertTrue(os.path.isfile(argv[1]))
+        # paths with spaces and other awkward characters, wherever this checkout
+        # lives: test_release_checks.CloneHookCommandTest
 
     def test_install_preserves_foreign_hooks_and_backs_up(self):
         original_text = self.write_settings(THIRD_PARTY_SETTINGS)
@@ -171,7 +175,8 @@ class InstallTest(EnvCase):
         self.assertEqual(len(self.backups()), 1)
         with open(os.path.join(os.path.dirname(self.settings), self.backups()[0]), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), original_text)
-        self.assertEqual(stat.S_IMODE(os.stat(self.settings).st_mode), 0o640)
+        if sys.platform != "win32":  # Windows has no such permission bits
+            self.assertEqual(stat.S_IMODE(os.stat(self.settings).st_mode), 0o640)
         text = self.read_settings()
         self.assertTrue(text.endswith("}\n"))
         self.assertIn("café", text)
@@ -257,6 +262,7 @@ class InstallTest(EnvCase):
         with self.assertRaises(hooks.SettingsError):
             hooks.update_hooks()
 
+    @POSIX_ONLY  # symlinks need special rights on Windows
     def test_explicit_path_and_symlink(self):
         real = os.path.join(self.tmp, "dotfiles", "settings.json")
         os.makedirs(os.path.dirname(real))
@@ -351,6 +357,7 @@ class HookRunnerTest(EnvCase):
         with open(config.data_path(sync.LOG_NAME)) as fh:
             self.assertIn("disk on fire", fh.read())
 
+    @POSIX_ONLY  # sessions and /dev/null
     def test_spawn_is_detached(self):
         """spawn_sync(): new session, stdio on /dev/null, returns immediately."""
         from unittest import mock
@@ -423,6 +430,7 @@ class HookRunnerTest(EnvCase):
         return False
 
     @unittest.skipUnless(HAVE_PIL, "the real sync renders with Pillow")
+    @unittest.skipIf(hasattr(socket, "AF_BLUETOOTH"), "the rfcomm transport would really try to connect here")
     def test_end_to_end_hook_spawns_real_sync(self):
         """Real launcher: hook -> detached sync -> render -> transport error -> recorded.
 

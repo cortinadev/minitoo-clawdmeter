@@ -156,7 +156,7 @@ class ResponseParsingTest(unittest.TestCase):
     VOLUME = h("01 06 00 04 09 55 08 70 00 02")
     ANNOUNCE_ACK = h("01 07 00 04 8b 55 00 01 ec 00 02")
     SHOWN = h("01 09 00 04 bd 55 13 01 05 00 38 01 02")
-    KEEPALIVE = h("01 0d 00 04 f7 55 4e 6f 62 02 32 bd 44 00 b1 03 02")  # contains 0x02 inside
+    KEEPALIVE = h("01 0d 00 04 f7 55 11 22 33 02 44 55 66 77 3b 03 02")  # synthetic payload, 0x02 inside
 
     def test_parse_known_responses(self):
         self.assertEqual(protocol.parse_response(self.VOLUME), (0x09, 0x55, b"\x08"))

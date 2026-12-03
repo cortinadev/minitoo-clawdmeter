@@ -9,7 +9,7 @@ Entry points:
   network, never writes to stdout, always exits 0.
 
 * run_sync()  -- `minitoo-clawdmeter sync`. Serialises device access with a
-  blocking flock (the MiniToo accepts a single client at a time), waits a
+  blocking file lock (the MiniToo accepts a single client at a time), waits a
   moment to coalesce bursts, builds the scene and sends it only if its
   signature differs from the last one sent successfully; then re-reads the
   store and repeats until what it sent is what the store says.
@@ -41,21 +41,23 @@ usage meters (5H, 7D, per-model) are quantised to what the screen can show
 cause resends, but a visible change does (as does a percentage of a meter
 that is not painted: it decides which meters are).
 
+Locks, detached processes and deadlines are the platform's (oscompat): flock,
+posix_spawn and SIGALRM on POSIX; msvcrt.locking, DETACHED_PROCESS and a
+timer thread on Windows.
+
 Imports of usage (urllib), render (Pillow) and the device layer are lazy:
 the hook path must stay stdlib-light.
 """
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import json
 import math
 import os
 import sys
 import time
 
-from . import config, state
+from . import config, launch, oscompat, state
 
 DEVICE_LOCK = "device.lock"
 QUEUE_LOCK = "sync.queue"
@@ -88,7 +90,7 @@ def log(component: str, message: str) -> None:
         except OSError:
             pass
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(path, "a") as fh:
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write("%s [%s %d] %s\n" % (stamp, component, os.getpid(), message))
     except Exception:  # noqa: BLE001 -- logging must never raise
         pass
@@ -228,7 +230,8 @@ def record_failure(scene: dict, error: str) -> None:
 # ---------------------------------------------------------------------------
 def _open_lock(name: str) -> int:
     os.makedirs(config.config_dir(), exist_ok=True)
-    return os.open(config.data_path(name), os.O_RDWR | os.O_CREAT, 0o644)
+    # O_BINARY only exists (and only matters) on Windows; 0 elsewhere.
+    return os.open(config.data_path(name), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
 
 
 def try_lock(name: str, attempts: int = 1, pause: float = 0.01) -> int | None:
@@ -236,14 +239,13 @@ def try_lock(name: str, attempts: int = 1, pause: float = 0.01) -> int | None:
     fd = _open_lock(name)
     for i in range(attempts):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except OSError as exc:
-            if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
-                os.close(fd)
-                raise
-            if i + 1 < attempts:
-                time.sleep(pause)
+            if oscompat.try_lock_fd(fd):
+                return fd
+        except OSError:
+            os.close(fd)
+            raise
+        if i + 1 < attempts:
+            time.sleep(pause)
     os.close(fd)
     return None
 
@@ -252,7 +254,7 @@ def release(fd: int | None) -> None:
     if fd is None:
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        oscompat.unlock_fd(fd)
     finally:
         os.close(fd)
 
@@ -273,7 +275,7 @@ class device_lock:
             if self.on_wait:
                 self.on_wait()
             fd = _open_lock(DEVICE_LOCK)
-            fcntl.flock(fd, fcntl.LOCK_EX)  # blocks; released by the holder or at its exit
+            oscompat.lock_fd(fd)  # blocks; released by the holder or at its exit
         self.fd = fd
         return self
 
@@ -350,22 +352,20 @@ def send_scene(scene: dict, cfg: dict, *, brightness: int | None = None,
 # sync
 # ---------------------------------------------------------------------------
 class _Deadline(BaseException):
-    """Raised by SIGALRM. BaseException so no `except Exception` swallows it."""
+    """Raised by the deadline (SIGALRM; a timer thread on Windows).
+    BaseException so no `except Exception` swallows it."""
+
+
+def _stuck() -> None:
+    log("sync", "still stuck long after its deadline; exiting")
 
 
 def _alarm(seconds: int) -> None:
-    import signal
-
-    def _raise(signum, frame):
-        raise _Deadline("timed out after %ss" % seconds)
-
-    signal.signal(signal.SIGALRM, _raise)
-    signal.alarm(seconds)
+    oscompat.set_deadline(seconds, _Deadline, on_stuck=_stuck)
 
 
 def _alarm_off() -> None:
-    import signal
-    signal.alarm(0)
+    oscompat.clear_deadline()
 
 
 def run_sync(force: bool = False, cfg: dict | None = None, *,
@@ -389,8 +389,9 @@ def run_sync(force: bool = False, cfg: dict | None = None, *,
     change can never fall between the two: see the module docstring.
 
     `force` skips the queue, the debounce and the first signature check.
-    `use_alarm` (CLI only, main thread) arms SIGALRM deadlines so a stuck
-    transport can never leave a sync hanging. `schedule_retry` (CLI) starts
+    `use_alarm` (CLI only, main thread) arms deadlines (SIGALRM; a timer
+    thread on Windows, see oscompat.set_deadline) so a stuck transport can
+    never leave a sync hanging. `schedule_retry` (CLI) starts
     the detached retrier after a failed send.
     """
     queue_fd = None
@@ -472,7 +473,8 @@ def _sync_rounds(force, cfg_arg, renderer, device_factory, usage_fetch, ctx, use
             return out
 
         if not cfg.get("mac"):
-            error = "no device configured (run: minitoo-clawdmeter configure --mac AA-BB-CC-DD-EE-FF)"
+            error = ("no device configured (run: minitoo-clawdmeter setup, "
+                     "or configure --mac AA-BB-CC-DD-EE-FF)")
             record_failure(scene, error)
             log("sync", error)
             return {"action": "failed", "scene": scene, "error": error}
@@ -580,15 +582,12 @@ def run_retrier(schedule=None, sleep=time.sleep, **sync_kwargs) -> dict:
 # hook fast path
 # ---------------------------------------------------------------------------
 def _cli_command(*args):
-    """argv + env to run this CLI in a fresh interpreter, whatever launched us."""
-    pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(pkg_dir)
-    launcher = os.path.join(root, "minitoo-clawdmeter")
-    env = dict(os.environ)
-    if os.path.isfile(launcher):
-        return [sys.executable, launcher] + list(args), env
-    env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    return [sys.executable, "-m", "minitoo_clawdmeter"] + list(args), env
+    """argv + env to run this CLI in a fresh interpreter, whatever launched us.
+
+    The same entry point as the hook command (launch.cli_argv): the detached
+    sync inherits the hook's working directory, the open project's folder,
+    which must never end up on its sys.path."""
+    return launch.cli_argv(sys.executable, *args), dict(os.environ)
 
 
 def _sync_command():
@@ -596,20 +595,11 @@ def _sync_command():
 
 
 def _spawn_detached(argv, env) -> None:
-    """Start a process fully detached: new session, stdio on /dev/null, no wait."""
+    """Start a process fully detached: new session (a detached, windowless
+    process on Windows), stdio on the null device, no wait."""
     if not sys.executable:
         raise RuntimeError("cannot locate the Python interpreter")
-    devnull = os.devnull
-    try:
-        os.posix_spawn(argv[0], argv, env, setsid=True, file_actions=[
-            (os.POSIX_SPAWN_OPEN, 0, devnull, os.O_RDONLY, 0),
-            (os.POSIX_SPAWN_OPEN, 1, devnull, os.O_WRONLY, 0),
-            (os.POSIX_SPAWN_OPEN, 2, devnull, os.O_WRONLY, 0),
-        ])
-    except (AttributeError, NotImplementedError, TypeError):
-        import subprocess  # slower import; only when posix_spawn(setsid) is unavailable
-        subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    oscompat.spawn_detached(argv, env)
 
 
 def spawn_sync() -> None:
@@ -658,11 +648,22 @@ def handle_hook_payload(payload: dict, spawn: callable | None = None,
     return None
 
 
+def _read_payload(stream) -> str:
+    """The hook's stdin as text. Claude Code writes UTF-8 whatever the locale,
+    so the bytes are decoded as UTF-8 here: a text stdin would use the locale's
+    encoding (cp1252 on most Windows setups) and could fail on, or garble, a
+    prompt or tool output in another script."""
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        return stream.read()  # already text (tests pass a StringIO)
+    return buffer.read().decode("utf-8", "replace")
+
+
 def run_hook(stdin=None) -> int:
     """Entry point of `minitoo-clawdmeter hook`. Silent; always returns 0."""
     try:
         stream = stdin if stdin is not None else sys.stdin
-        raw = "" if stream is None or stream.isatty() else stream.read()
+        raw = "" if stream is None or stream.isatty() else _read_payload(stream)
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}

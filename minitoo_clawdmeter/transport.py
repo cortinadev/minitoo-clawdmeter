@@ -6,11 +6,11 @@ wait for the device to ask for the data), wait for the "shown" reply after an
 animation, optionally wait for the answer to a query, then close. Every step
 has a timeout; nothing here can hang.
 
-Backends (both return the same result dict and raise TransportError):
+Backends (all return the same result dict and raise TransportError):
 
-* MacSwiftTransport -- macOS. Runs the native helper
-  (tools/minitoo_send.swift -> minitoo_clawdmeter/bin/minitoo_send) once per
-  job and parses its RESULT line. IOBluetooth on macOS is the only thing that
+* MacSwiftTransport -- macOS. Runs the native helper (minitoo_send.swift,
+  built by `setup`; native.py says where the binary lives) once per job and
+  parses its RESULT line. IOBluetooth on macOS is the only thing that
   reaches the MiniToo's app channel; /dev/cu.DivoomMiniToo-Audio does not.
   Writing the instant the channel opens can leave the link "dead" (open, but
   the device never answers, for seconds up to ~2 minutes): both backends wait
@@ -19,6 +19,10 @@ Backends (both return the same result dict and raise TransportError):
   after a growing pause (a dead link never recovered within one process).
 * RfcommTransport -- Linux (BlueZ AF_BLUETOOTH socket), same sequence in
   Python. Not testable on macOS; only covered by unit tests with a fake socket.
+* WindowsRfcommTransport -- Windows (Winsock AF_BLUETOOTH/BTPROTO_RFCOMM
+  socket, CPython 3.9+), the very same Python sequence, retries and pauses
+  as RfcommTransport. Experimental: never run on Windows hardware, only
+  covered by unit tests with a fake socket.
 
 Result dict keys (always present): ok, code, stage, attempts, processes,
 open_ms, sent, announce_ack, final_ack, elapsed_s, rx (list of hex frames),
@@ -36,7 +40,7 @@ import tempfile
 import time
 from typing import Callable, Dict, List, Optional, Sequence
 
-from . import protocol
+from . import config, protocol
 
 
 class TransportError(RuntimeError):
@@ -45,7 +49,7 @@ class TransportError(RuntimeError):
         self.result = result or {}
 
 
-# Helper exit codes (see tools/minitoo_send.swift).
+# Helper exit codes (see minitoo_send.swift).
 EXIT_OK = 0
 EXIT_OPEN_FAILED = 2
 EXIT_BAD_ADDRESS = 3
@@ -88,7 +92,15 @@ DEFAULTS = {
 
 
 def _normalise_mac(mac: str, sep: str) -> str:
-    return mac.strip().replace(":", "-").replace("-", sep)
+    """The address in the form the OS API wants: config.normalize_mac (any
+    accepted spelling, e.g. AABBCCDDEEFF as Windows shows it), then `sep`
+    between the bytes. Something that is not an address is passed on as
+    given (stripped): the helper or the socket reports it."""
+    try:
+        mac = config.normalize_mac(mac)
+    except ValueError:
+        mac = mac.strip()
+    return mac.replace(":", "-").replace("-", sep)
 
 
 def _new_result() -> dict:
@@ -161,15 +173,15 @@ class MacSwiftTransport:
     @property
     def binary(self) -> str:
         if self._binary is None:
-            here = os.path.dirname(os.path.abspath(__file__))
-            self._binary = os.path.join(here, "bin", "minitoo_send")
+            from . import native
+            self._binary = native.helper_path()
         return self._binary
 
     def connect(self):
         if not os.access(self.binary, os.X_OK):
             raise TransportError(
-                f"native helper not found at {self.binary}. Build it with: "
-                "tools/build_native.sh (requires Xcode command line tools)."
+                f"native helper not found at {self.binary}. Run: minitoo-clawdmeter setup "
+                "(it builds the helper; needs the Xcode Command Line Tools)."
             )
 
     def close(self):
@@ -457,10 +469,19 @@ def run_job_on_socket(sock, packets: Sequence[bytes], *, opts: dict, expect: Opt
     return result
 
 
+def _have_rfcomm_sockets() -> bool:
+    return hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_RFCOMM")
+
+
 class RfcommTransport:
     """Native Bluetooth RFCOMM socket transport (Linux/BlueZ only)."""
 
+    # TransportError text when this Python has no RFCOMM sockets.
+    unavailable = ("RFCOMM sockets are not available on this platform (macOS has no "
+                   "AF_BLUETOOTH). Use the macos transport instead.")
+
     def __init__(self, mac: str, channel: int = 1, socket_factory=None, **options):
+        # Both BlueZ and Winsock (CPython's setbdaddr) want "AA:BB:CC:DD:EE:FF".
         self.mac = _normalise_mac(mac, ":")
         self.channel = int(channel or 1)
         self.options = dict(DEFAULTS)
@@ -470,15 +491,12 @@ class RfcommTransport:
     def _make_socket(self):
         if self._factory is not None:
             return self._factory()
-        if not hasattr(socket, "AF_BLUETOOTH"):
-            raise TransportError(
-                "RFCOMM sockets are not available on this platform (macOS has no "
-                "AF_BLUETOOTH). Use the macos transport instead."
-            )
+        if not _have_rfcomm_sockets():
+            raise TransportError(self.unavailable)
         return socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
 
     def connect(self):
-        if self._factory is None and not hasattr(socket, "AF_BLUETOOTH"):
+        if self._factory is None and not _have_rfcomm_sockets():
             self._make_socket()  # raises the explanatory TransportError
 
     def close(self):
@@ -547,12 +565,31 @@ class RfcommTransport:
         )
 
 
+class WindowsRfcommTransport(RfcommTransport):
+    """Winsock RFCOMM socket transport (Windows, experimental).
+
+    CPython 3.9+ on Windows has socket.AF_BLUETOOTH + BTPROTO_RFCOMM; the
+    address is "AA:BB:CC:DD:EE:FF" and the channel is given, so no SDP lookup
+    happens. Everything else -- open attempts and their timeout, the pause
+    after opening, the liveness probe, the announce/ack handshake, retries on
+    fresh connections with backoff -- is RfcommTransport's, i.e. the same
+    numbers the MiniToo needed on macOS (DEFAULTS). The device must be paired
+    in Windows first. Never run on real Windows hardware.
+    """
+
+    unavailable = ("Bluetooth RFCOMM sockets are not available in this Python (no socket.AF_BLUETOOTH / "
+                   "BTPROTO_RFCOMM). Use CPython 3.9 or newer for Windows from python.org.")
+
+
 def make_transport(transport: str = "macos", mac: Optional[str] = None, channel: int = 1, **options):
-    """Factory. transport is 'macos' (native Swift helper) or 'rfcomm' (Linux)."""
+    """Factory. transport is 'macos' (native Swift helper), 'rfcomm' (Linux)
+    or 'windows' (Winsock socket, experimental)."""
     if not mac:
         raise TransportError(f"{transport} transport needs a MAC address (run: configure --mac ...)")
     if transport in ("macos", "iobt", "iobluetooth", "swift"):
         return MacSwiftTransport(mac, channel=channel, **options)
     if transport == "rfcomm":
         return RfcommTransport(mac, channel=channel, **options)
+    if transport == "windows":
+        return WindowsRfcommTransport(mac, channel=channel, **options)
     raise TransportError(f"unknown transport: {transport}")

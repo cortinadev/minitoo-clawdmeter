@@ -16,6 +16,9 @@ import time
 
 STATES = ("working", "waiting", "idle", "sleep", "error")  # == render.STATES
 ANIMATIONS = ("all", "attention", "off")
+# `listen` holds the device lock: a sync waiting behind it gives up after
+# sync.LOCK_WAIT_MAX_S (7 min), and the next hook event syncs again.
+LISTEN_MAX_S = 1800
 
 
 # --------------------------------------------------------------------------
@@ -42,6 +45,15 @@ def _device_error_types() -> tuple:
     return transport_errors()
 
 
+def _missing_pillow(exc) -> bool:
+    return isinstance(exc, ImportError) and (getattr(exc, "name", None) or "").split(".")[0] == "PIL"
+
+
+def _pillow_message() -> str:
+    return ("Pillow is not installed for %s. Install it with: %s -m pip install Pillow "
+            "(or run: minitoo-clawdmeter setup, which explains the options)" % (sys.executable, sys.executable))
+
+
 def _run_device(action, what: str):
     """Run a device action; turn failures into one clear line, no traceback."""
     errors = _device_error_types()
@@ -52,6 +64,8 @@ def _run_device(action, what: str):
     except errors as exc:  # type: ignore[misc]
         _fail("%s failed: %s" % (what, exc))
     except ImportError as exc:
+        if _missing_pillow(exc):
+            _fail("%s: %s" % (what, _pillow_message()))
         _fail("%s: device layer unavailable (%s)" % (what, exc))
     except Exception as exc:  # noqa: BLE001
         _fail("%s failed: %s: %s" % (what, exc.__class__.__name__, exc))
@@ -63,8 +77,8 @@ def _lock_notice():
 
 def _require_mac(cfg):
     if not cfg.get("mac"):
-        _fail("no device configured. Run: minitoo-clawdmeter list-devices, then "
-              "minitoo-clawdmeter configure --mac XX-XX-XX-XX-XX-XX")
+        _fail("no device configured. Run: minitoo-clawdmeter setup "
+              "(or: minitoo-clawdmeter configure --mac AA-BB-CC-DD-EE-FF)")
 
 
 def _fmt_minutes(minutes) -> str:
@@ -173,64 +187,62 @@ def cmd_configure(args):
     from . import config
     values = _overrides(args)
     if values.get("mac"):
-        values["mac"] = values["mac"].strip().replace(":", "-").upper()
+        try:
+            values["mac"] = config.normalize_mac(values["mac"])
+        except ValueError as exc:
+            _fail(str(exc))
     cfg = config.save(**values)
     print("Saved config to %s:" % config.config_path())
     print(json.dumps(cfg, indent=2))
 
 
 def _bluetooth_devices():
-    """[(name, address, connected)] from system_profiler (no blueutil needed)."""
-    import subprocess
+    """[(name, address, connected)] of the paired devices (platforms.py: per OS;
+    `connected` is None where the OS does not say)."""
+    from . import platforms
+    platform = platforms.current()
     try:
-        out = subprocess.run(["system_profiler", "SPBluetoothDataType", "-json"],
-                             capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError) as exc:
-        _fail("could not run system_profiler: %s" % exc)
-    if out.returncode != 0:
-        _fail("system_profiler failed: %s" % (out.stderr.strip() or out.returncode))
-    try:
-        data = json.loads(out.stdout or "{}")
-    except ValueError:
-        _fail("could not parse system_profiler output")
-    return parse_bluetooth(data)
+        return platform.discover()
+    except platforms.DiscoveryError as exc:
+        _fail("%s. %s" % (exc, platform.address_hint or "Pass the address to setup or configure with --mac."))
 
 
 def parse_bluetooth(data) -> list:
-    devices = []
-    for controller in data.get("SPBluetoothDataType", []) or []:
-        if not isinstance(controller, dict):
-            continue
-        for key, connected in (("device_connected", True), ("device_not_connected", False)):
-            for entry in controller.get(key, []) or []:
-                if not isinstance(entry, dict):
-                    continue
-                for name, props in entry.items():
-                    if isinstance(props, dict) and props.get("device_address"):
-                        devices.append((name, props["device_address"].replace(":", "-").upper(), connected))
-    return devices
+    """system_profiler JSON -> devices (kept here for callers of the old name)."""
+    from .platforms import parse_system_profiler
+    return parse_system_profiler(data)
 
 
 def cmd_list_devices(args):
+    from . import platforms
     devices = _bluetooth_devices()
     if not devices:
         print("No paired Bluetooth devices found.")
+        hint = platforms.current().address_hint
+        if hint:
+            print(hint)
         return
-    devices.sort(key=lambda d: (0 if "minitoo" in d[0].lower() else 1, not d[2], d[0].lower()))
+    devices.sort(key=lambda d: (0 if platforms.is_minitoo(d[0]) else 1, not d[2], d[0].lower()))
     print("Paired Bluetooth devices:")
     match = None
     for name, mac, connected in devices:
-        is_minitoo = "minitoo" in name.lower()
+        is_minitoo = platforms.is_minitoo(name)
         if is_minitoo and match is None:
             match = mac
         marker = "  <-- MiniToo" if is_minitoo else ""
         print("  %-32s %s  %s%s" % (name, mac, "connected" if connected else "         ", marker))
     if match:
-        print("\nConfigure with:  minitoo-clawdmeter configure --mac %s" % match)
+        print("\nSet it up with:  minitoo-clawdmeter setup --mac %s" % match)
+        print("(or only save it: minitoo-clawdmeter configure --mac %s)" % match)
 
 
 def cmd_preview(args):
-    from . import render
+    try:
+        from . import render
+    except ImportError as exc:
+        if _missing_pillow(exc):
+            _fail(_pillow_message())
+        raise
     cfg = _load_cfg(args)
     scene = _scene_from_args(args, cfg)
     out = args.output or "preview-%s.png" % args.state
@@ -384,9 +396,11 @@ def cmd_status(args):
         }, indent=2, default=str))
         return
 
-    print("Config   : %s%s" % (config.config_path(), "" if config.file_exists() else " (not created yet)"))
+    print("Config   : %s%s" % (config.config_path(), "" if config.file_exists() else
+                                " (not created yet; run: minitoo-clawdmeter setup)"))
     print("Device   : %s (%s)  brightness=%s  animation=%s" % (
-        cfg.get("mac") or "NOT CONFIGURED", cfg["transport"], cfg.get("brightness"), cfg["animation"]))
+        cfg.get("mac") or "NOT CONFIGURED (run: minitoo-clawdmeter setup)", cfg["transport"],
+        cfg.get("brightness"), cfg["animation"]))
     print("Usage    : %s, ttl %ss, stale sessions after %sh" % (
         "on" if cfg["usage"] else "off", int(cfg["usage_ttl"]), cfg["stale_hours"]))
 
@@ -429,7 +443,7 @@ def cmd_status(args):
     events = hooks.installed_events()
     missing = [e for e in hooks.EVENTS if e not in events]
     print("\nHooks    : %s" % ("installed" if not missing else
-                               "missing %s (run install-hooks)" % ", ".join(missing)))
+                               "missing %s (run: minitoo-clawdmeter setup, or install-hooks)" % ", ".join(missing)))
     print("Log      : %s" % config.data_path(sync.LOG_NAME))
 
 
@@ -437,6 +451,24 @@ def _check(label, ok, detail="", level=None):
     level = level or ("OK" if ok else "FAIL")
     print("  [%-4s] %s%s" % (level, label, (": " + detail) if detail else ""))
     return level
+
+
+def _transport_checks(transport: str) -> list:
+    """Doctor lines for a transport that cannot work on this OS (platforms.py),
+    or that needs Bluetooth sockets this Python lacks (prints nothing for
+    macos on macOS)."""
+    from . import platforms
+    platform = platforms.current()
+    results = []
+    problem = platform.transport_problem(transport)
+    if problem:
+        results.append(_check("transport for this OS", False, "%s does not work on %s; use --transport %s" % (
+            transport, platform.label, " / ".join(platform.transports or ())), "WARN"))
+    if transport in platforms.SOCKET_TRANSPORTS:
+        have = platforms.bluetooth_sockets()
+        results.append(_check("Bluetooth sockets", have, "socket.AF_BLUETOOTH + BTPROTO_RFCOMM" if have else
+                              "this Python (%s) has no socket.AF_BLUETOOTH / BTPROTO_RFCOMM" % sys.executable))
+    return results
 
 
 def cmd_doctor(args):
@@ -447,16 +479,18 @@ def cmd_doctor(args):
     print("Config")
     path = config.config_path()
     if not config.file_exists():
-        results.append(_check("config file", False, "%s missing (run configure)" % path, "WARN"))
+        results.append(_check("config file", False, "%s missing (run: minitoo-clawdmeter setup)" % path, "WARN"))
     else:
         try:
-            with open(path) as fh:
+            with open(path, encoding="utf-8") as fh:
                 json.load(fh)
             results.append(_check("config file", True, path))
         except (OSError, ValueError) as exc:
             results.append(_check("config file", False, "%s unreadable: %s" % (path, exc)))
     results.append(_check("transport", cfg["transport"] in config.TRANSPORTS, cfg["transport"]))
-    results.append(_check("device MAC", bool(cfg.get("mac")), cfg.get("mac") or "not set (run list-devices / configure)"))
+    results += _transport_checks(cfg["transport"])
+    results.append(_check("device MAC", bool(cfg.get("mac")),
+                          cfg.get("mac") or "not set (run: minitoo-clawdmeter setup)"))
     print("  [info] animation=%s brightness=%s usage=%s ttl=%ss stale=%sh" % (
         cfg["animation"], cfg.get("brightness"), cfg["usage"], int(cfg["usage_ttl"]), cfg["stale_hours"]))
 
@@ -465,27 +499,38 @@ def cmd_doctor(args):
         import PIL
         results.append(_check("Pillow", True, PIL.__version__))
     except ImportError:
-        results.append(_check("Pillow", False, "not installed for %s" % sys.executable))
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    helper = os.path.join(root, "minitoo_clawdmeter", "bin", "minitoo_send")
-    source = os.path.join(root, "tools", "minitoo_send.swift")
-    if cfg["transport"] == "macos":
-        if not os.path.isfile(helper):
-            results.append(_check("native helper", False, "%s missing (run tools/build_native.sh)" % helper))
-        elif not os.access(helper, os.X_OK):
-            results.append(_check("native helper", False, "%s is not executable" % helper))
-        elif os.path.exists(source) and os.path.getmtime(source) > os.path.getmtime(helper):
-            results.append(_check("native helper", False, "older than %s (rebuild with tools/build_native.sh)" % source, "WARN"))
+        results.append(_check("Pillow", False, "not installed for %s (run: minitoo-clawdmeter setup)"
+                              % sys.executable))
+    from . import native
+    if native.needs_helper(cfg["transport"]):
+        st = native.status()
+        helper = st["path"]
+        if st["state"] == "missing":
+            results.append(_check("native helper", False, "%s missing (run: minitoo-clawdmeter setup)" % helper))
+        elif st["state"] == "broken":
+            results.append(_check("native helper", False, "%s is %s (run: minitoo-clawdmeter setup)"
+                                  % (helper, st["detail"])))
+        elif st["state"] == "stale":
+            results.append(_check("native helper", False, "%s is %s (rebuild it: minitoo-clawdmeter setup)"
+                                  % (helper, st["detail"]), "WARN"))
         else:
-            results.append(_check("native helper", True, helper))
+            results.append(_check("native helper", True, helper + (
+                " (old location; `minitoo-clawdmeter build-helper --force` puts it in %s)" % native.user_helper_path()
+                if st["legacy"] else "")))
 
     print("Claude Code")
     events = hooks.installed_events()
     missing = [e for e in hooks.EVENTS if e not in events]
     if not missing:
         results.append(_check("hooks", True, "%s (%s)" % (", ".join(events), hooks.settings_path())))
+        try:
+            if not hooks.is_current():
+                results.append(_check("hook command", False, "the hooks do not run this copy (%s); to point "
+                                      "them here run: minitoo-clawdmeter setup" % hooks.hook_command(), "WARN"))
+        except hooks.SettingsError as exc:  # Windows: a path no hook command can hold
+            results.append(_check("hook command", False, str(exc), "WARN"))
     else:
-        results.append(_check("hooks", False, "missing %s in %s (run install-hooks)" % (
+        results.append(_check("hooks", False, "missing %s in %s (run: minitoo-clawdmeter setup)" % (
             ", ".join(missing), hooks.settings_path()), "WARN"))
     if cfg["usage"]:
         from . import usage
@@ -553,6 +598,82 @@ def cmd_watch_usage(args):
         print("\nstopped.")
 
 
+def cmd_setup(args):
+    from . import wizard
+    sys.exit(wizard.run(args))
+
+
+def cmd_build_helper(args):
+    from . import native
+    if not native.supported():
+        _fail("the native helper is only used on macOS (the macos transport)")
+    st = native.status()
+    if st["state"] == "ok" and not args.force:
+        print("Helper up to date: %s" % st["path"])
+        return
+    print("Building %s (%s); this can take a minute..." % (
+        native.user_helper_path(), "forced" if args.force and st["state"] == "ok" else st["detail"]))
+    try:
+        built = native.build()
+    except native.BuildError as exc:
+        if exc.output:
+            print(exc.output, file=sys.stderr)
+        _fail("%s\n%s" % (exc, "\n".join(exc.fix)))
+    print("Built %s" % built["path"])
+
+
+def _helper_outdated() -> bool:
+    """The macOS helper runs but was built from another version of its source
+    (an older build lacks the capture mode `listen` relies on)."""
+    from . import native
+    return native.status()["state"] == "stale"
+
+
+def cmd_listen(args):
+    from . import events, native, sync
+    from .transport import TransportError, make_transport
+    cfg = _load_cfg(args)
+    _require_mac(cfg)
+    try:
+        # One connection per run_job: drops and failed opens come back to
+        # events.listen(), which records them and reconnects.
+        transport = make_transport(cfg["transport"], cfg["mac"], cfg.get("channel") or 1, process_retries=1)
+        transport.connect()
+    except TransportError as exc:
+        _fail(str(exc))
+    if native.needs_helper(cfg["transport"]) and _helper_outdated():
+        print("warning: the native helper is out of date; rebuild it with `minitoo-clawdmeter "
+              "build-helper` to also see unframed bytes and link drops", file=sys.stderr)
+    out = None
+    if args.output:
+        try:
+            out = open(args.output, "w", encoding="utf-8")
+        except OSError as exc:
+            _fail("cannot write %s: %s" % (args.output, exc))
+    fmt = "jsonl" if args.output and args.output.lower().endswith((".jsonl", ".json")) else "text"
+    print("Listening for about %ss (Ctrl-C to stop). Only the read-only volume query (0x09) is sent, "
+          "once per connection; display updates wait until this ends." % ("%g" % args.seconds))
+    print("'*' marks what is new or unexpected; repeated keepalives are %s." % (
+        "shown" if args.all else "hidden (--all shows them)"))
+    capture = events.Capture(echo=lambda line: print(line, flush=True), out=out, fmt=fmt,
+                             show_all=args.all, mac=cfg["mac"], seconds=args.seconds)
+    try:
+        with sync.device_lock(on_wait=_lock_notice):
+            with events.capture_env():
+                events.listen(transport, capture, args.seconds)
+    except KeyboardInterrupt:
+        capture.link("stopped", "interrupted (Ctrl-C)", notable=False)
+    finally:
+        summary = capture.finish()
+        if out is not None:
+            out.close()
+    print("")
+    for line in events.format_summary(summary):
+        print(line)
+    if args.output:
+        print("Capture saved to %s" % args.output)
+
+
 def cmd_install_hooks(args):
     from .hooks import SettingsError, install_hooks
     try:
@@ -605,8 +726,9 @@ def build_parser():
 
     dev = argparse.ArgumentParser(add_help=False)
     g = dev.add_argument_group("device overrides (flag > MINITOO_* env > config file)")
-    g.add_argument("--transport", choices=["macos", "rfcomm"])
-    g.add_argument("--mac", help="Bluetooth MAC, e.g. AA-BB-CC-DD-EE-FF")
+    g.add_argument("--transport", choices=list(config.TRANSPORTS),
+                   help="default: %s on this system" % config.default_transport())
+    g.add_argument("--mac", help="Bluetooth MAC, e.g. AA-BB-CC-DD-EE-FF (or AABBCCDDEEFF)")
     g.add_argument("--channel", type=int, help="RFCOMM channel (1 on the MiniToo)")
 
     app = argparse.ArgumentParser(add_help=False)
@@ -637,15 +759,42 @@ def build_parser():
                         "MIN 0-%d)" % max_min)
     g.add_argument("--live-usage", action="store_true", help="start from the real (cached) usage")
 
+    # The user settings file, written so that it reads right on every system
+    # (%USERPROFILE%\.claude\settings.json on Windows, not ~/.claude/...).
+    settings_file = os.path.join(".claude", "settings.json")
+    settings_default = "the MINITOO_CLAUDE_SETTINGS variable, else %s in your home folder" % settings_file
+
     p = argparse.ArgumentParser(prog="minitoo-clawdmeter",
-                                description="Claude Code sessions and usage on a Divoom MiniToo")
+                                description="Claude Code sessions and usage on a Divoom MiniToo",
+                                epilog="New here? Run: minitoo-clawdmeter setup")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    c = sub.add_parser(
+        "setup", parents=[dev],
+        help="guided setup: check requirements, build the helper, find the MiniToo, save the config, "
+             "ping it and (after asking) install the Claude Code hooks",
+        description="Guided, re-runnable setup. Each step says what to do if it fails; running it again "
+                    "only changes what is not right yet.")
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("-y", "--yes", action="store_true",
+                   help="install the Claude Code hooks without asking (non-interactive use)")
+    g.add_argument("--no-hooks", action="store_true", help="do not touch the Claude Code settings")
+    c.add_argument("--no-ping", action="store_true", help="do not talk to the device")
+    c.add_argument("--rebuild", action="store_true", help="rebuild the native helper even if it is up to date")
+    c.add_argument("--settings", metavar="PATH",
+                   help="Claude Code settings file (default: %s)" % settings_default)
+    c.set_defaults(func=cmd_setup)
+
+    c = sub.add_parser("build-helper", help="build the macOS Bluetooth helper if it is missing or out of date "
+                                            "(setup does this too)")
+    c.add_argument("--force", action="store_true", help="rebuild even if it is up to date")
+    c.set_defaults(func=cmd_build_helper)
 
     c = sub.add_parser("configure", parents=[dev, app], help="save settings to the config file")
     c.set_defaults(func=cmd_configure)
 
-    sub.add_parser("list-devices", help="list paired Bluetooth devices (find the MiniToo MAC)").set_defaults(
-        func=cmd_list_devices)
+    sub.add_parser("list-devices", help="list paired Bluetooth devices (find the MiniToo MAC; setup does it "
+                                        "for you)").set_defaults(func=cmd_list_devices)
 
     c = sub.add_parser("preview", parents=[scene, app], help="render a scene to .png/.gif (no device)")
     c.add_argument("--scale", type=int, default=4)
@@ -686,11 +835,28 @@ def build_parser():
     c.add_argument("--once", action="store_true")
     c.set_defaults(func=cmd_watch_usage)
 
-    for name, func, verb in (("install-hooks", cmd_install_hooks, "add"),
-                             ("uninstall-hooks", cmd_uninstall_hooks, "remove")):
-        c = sub.add_parser(name, help="%s our hooks in ~/.claude/settings.json" % verb)
-        c.add_argument("--settings", metavar="PATH",
-                       help="settings file to edit (default: $MINITOO_CLAUDE_SETTINGS or ~/.claude/settings.json)")
+    def listen_seconds(value):
+        number = float(value)
+        if not 1 <= number <= LISTEN_MAX_S:
+            raise argparse.ArgumentTypeError("must be 1-%d seconds" % LISTEN_MAX_S)
+        return number
+
+    c = sub.add_parser("listen", parents=[dev],
+                       help="diagnostic tool: log the traffic the MiniToo sends by itself (sends only the "
+                            "read-only volume query)")
+    c.add_argument("--seconds", type=listen_seconds, default=60.0,
+                   help="how long to listen (default 60, max %d); display updates wait meanwhile" % LISTEN_MAX_S)
+    c.add_argument("--all", action="store_true", help="also print repeated keepalives and periodic messages")
+    c.add_argument("-o", "--output", metavar="FILE",
+                   help="save every frame, keepalives included (.jsonl/.json = JSON lines, else text); "
+                        "the MAC is masked")
+    c.set_defaults(func=cmd_listen)
+
+    for name, func, verb in (("install-hooks", cmd_install_hooks, "add our hooks to"),
+                             ("uninstall-hooks", cmd_uninstall_hooks, "remove our hooks from")):
+        c = sub.add_parser(name, help="%s Claude Code's user settings (%s in your home folder)"
+                           % (verb, settings_file))
+        c.add_argument("--settings", metavar="PATH", help="settings file to edit (default: %s)" % settings_default)
         c.set_defaults(func=func)
 
     return p

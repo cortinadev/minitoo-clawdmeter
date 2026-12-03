@@ -1,8 +1,9 @@
 """Configuration resolution: defaults < config file < MINITOO_* env < CLI flags.
 
-The config file lives at ~/.config/minitoo-clawdmeter/config.json (the whole
-directory, sessions and caches included, can be moved with MINITOO_CONFIG_DIR)
-and looks like:
+The config file lives at ~/.config/minitoo-clawdmeter/config.json
+(%APPDATA%\\minitoo-clawdmeter\\config.json on Windows; the whole directory,
+sessions and caches included, can be moved with MINITOO_CONFIG_DIR) and looks
+like:
 
     {
       "transport": "macos",
@@ -15,8 +16,10 @@ and looks like:
       "stale_hours": 12
     }
 
-"transport" is "macos" (native Swift/IOBluetooth helper) or "rfcomm" (Linux
-BlueZ socket). Both open RFCOMM "channel" directly (1 on the MiniToo).
+"transport" is "macos" (native Swift/IOBluetooth helper), "rfcomm" (Linux
+BlueZ socket) or "windows" (Winsock RFCOMM socket, experimental); the default
+is "windows" on Windows and "macos" everywhere else. All of them open RFCOMM
+"channel" directly (1 on the MiniToo).
 "brightness" (0-100), when set, is sent to the device only when it changes.
 "animation" is "all" (animate every state), "attention" (animate only when a
 session is waiting for you) or "off" (still frames).
@@ -32,11 +35,19 @@ from __future__ import annotations
 import json
 import os
 
+from . import oscompat
+
 ANIMATIONS = ("all", "attention", "off")
-TRANSPORTS = ("macos", "rfcomm")
+TRANSPORTS = ("macos", "rfcomm", "windows")
+
+
+def default_transport() -> str:
+    """The transport used when none is configured: decided by the platform."""
+    return "windows" if oscompat.is_windows() else "macos"
+
 
 DEFAULTS: dict = {
-    "transport": "macos",
+    "transport": default_transport(),
     "mac": None,
     "channel": 1,
     "brightness": None,
@@ -72,7 +83,7 @@ MAX_RESET_MIN = 31 * 24 * 60
 # paths (everything we write lives under config_dir())
 # ---------------------------------------------------------------------------
 def config_dir() -> str:
-    return os.environ.get("MINITOO_CONFIG_DIR") or os.path.expanduser("~/.config/minitoo-clawdmeter")
+    return os.environ.get("MINITOO_CONFIG_DIR") or oscompat.default_config_dir()
 
 
 def config_path() -> str:
@@ -91,13 +102,39 @@ def data_path(name: str) -> str:
 # ---------------------------------------------------------------------------
 # load / save
 # ---------------------------------------------------------------------------
+def _defaults() -> dict:
+    return dict(DEFAULTS, transport=default_transport())
+
+
 def _read_file() -> dict:
     try:
-        with open(config_path()) as fh:
-            data = json.load(fh)
+        data = json.loads(oscompat.read_text(config_path()))
         return data if isinstance(data, dict) else {}
     except (ValueError, OSError):
         return {}
+
+
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def normalize_mac(text) -> str:
+    """A Bluetooth address as stored: "AA-BB-CC-DD-EE-FF".
+
+    Accepts colons or dashes ("aa:bb:cc:dd:ee:ff", as macOS shows it) or no
+    separator at all ("AABBCCDDEEFF", as Windows' Device Manager shows it).
+    Raises ValueError for anything else (None and non-strings included).
+
+    The one address normalisation of the package: configure, setup, device
+    discovery (platforms, the Windows registry) and the transports use it.
+    """
+    raw = str(text or "").strip()
+    groups = raw.replace("-", ":").split(":")
+    if len(groups) == 1 and len(raw) == 12:
+        groups = [raw[i:i + 2] for i in range(0, 12, 2)]
+    if len(groups) != 6 or any(len(g) != 2 or not set(g) <= _HEX for g in groups):
+        raise ValueError("not a Bluetooth address: %r (expected AA-BB-CC-DD-EE-FF, "
+                         "AA:BB:CC:DD:EE:FF or AABBCCDDEEFF)" % raw)
+    return "-".join(groups).upper()
 
 
 def _as_bool(value) -> bool:
@@ -130,7 +167,7 @@ def _normalize(cfg: dict) -> dict:
 
 def load(overrides: dict | None = None) -> dict:
     """Resolve the effective config. `overrides` are CLI flags; None = not given."""
-    cfg = dict(DEFAULTS)
+    cfg = _defaults()
     cfg.update({k: v for k, v in _read_file().items() if v is not None})
     for key, env in _ENV.items():
         value = os.environ.get(env)
@@ -148,7 +185,7 @@ def file_exists() -> bool:
 
 def save(**kwargs) -> dict:
     """Merge non-None kwargs into the config file (atomically) and return it."""
-    cfg = dict(DEFAULTS)
+    cfg = _defaults()
     cfg.update(_read_file())
     for key, value in kwargs.items():
         if value is not None:
@@ -159,8 +196,8 @@ def save(**kwargs) -> dict:
             cfg[key] = int(cfg[key])
     os.makedirs(config_dir(), exist_ok=True)
     tmp = "%s.%d.tmp" % (config_path(), os.getpid())
-    with open(tmp, "w") as fh:
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2)
         fh.write("\n")
-    os.replace(tmp, config_path())
+    oscompat.replace_file(tmp, config_path())
     return cfg

@@ -71,9 +71,11 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from . import __version__, config, meters
+from . import __version__, config, meters, oscompat
 
-CREDENTIALS_FILE = os.path.expanduser("~/.claude/.credentials.json")
+# Where Claude Code keeps its login on Linux and Windows
+# (%USERPROFILE%\.claude\.credentials.json); macOS uses the Keychain.
+CREDENTIALS_FILE = os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -145,7 +147,7 @@ def _usable_token(value: Any) -> Optional[str]:
 
 def _token_from_file() -> Optional[str]:
     try:
-        with open(CREDENTIALS_FILE) as fh:
+        with open(CREDENTIALS_FILE, encoding="utf-8") as fh:
             data = json.load(fh)
         return data.get("claudeAiOauth", {}).get("accessToken") or None
     except (OSError, ValueError, AttributeError):
@@ -153,6 +155,8 @@ def _token_from_file() -> Optional[str]:
 
 
 def _token_from_keychain() -> Optional[str]:
+    if oscompat.is_windows():
+        return None  # no Keychain (nor `security`): the file is the only source
     try:
         out = subprocess.run(
             ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
@@ -438,8 +442,7 @@ def fetch_meters() -> Tuple[List[Dict[str, Any]], str]:
 def read_cache() -> Optional[Dict[str, Any]]:
     """The cache file, or None if missing, unreadable or of another version."""
     try:
-        with open(cache_path()) as fh:
-            data = json.load(fh)
+        data = json.loads(oscompat.read_text(cache_path()))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
@@ -450,9 +453,9 @@ def read_cache() -> Optional[Dict[str, Any]]:
 def _write_cache(data: Dict[str, Any]) -> None:
     os.makedirs(config.config_dir(), exist_ok=True)
     tmp = "%s.%d.tmp" % (cache_path(), os.getpid())
-    with open(tmp, "w") as fh:
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1)
-    os.replace(tmp, cache_path())
+    oscompat.replace_file(tmp, cache_path())
 
 
 def summarize(raw: Any, now: Optional[float] = None) -> Optional[List[Dict[str, Any]]]:

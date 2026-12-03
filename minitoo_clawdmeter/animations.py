@@ -3,9 +3,13 @@
 Two sources, same output:
 
 * the local animation file ``clawd_animations.json`` written by
-  ``tools/build_animations.py`` (git-ignored, see that tool for the format);
+  ``tools/build_animations.py`` (never committed nor packaged, see that tool
+  for the format). It is looked for first in the config folder
+  (``~/.config/minitoo-clawdmeter``, ``$MINITOO_CONFIG_DIR``), where the tool
+  writes it and where a pipx install can see it, then next to this module,
+  where older versions of the tool wrote it inside a clone;
 * the small static sprites in :mod:`creatures`, used whenever that file is
-  missing or unreadable. This is what a fresh clone of the repository runs.
+  missing or unreadable. This is what a fresh install runs.
 
 Everything here works in *cell* units (one image pixel per art pixel);
 :mod:`render` scales the result up with nearest-neighbour. A :class:`Clip` is
@@ -22,9 +26,14 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image
 
-DEFAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clawd_animations.json")
+from . import config
+
+FILE_NAME = "clawd_animations.json"
+# Where tools/build_animations.py wrote the file before it defaulted to the
+# config folder (inside a clone); still read, after the config folder.
+PACKAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), FILE_NAME)
 # Point the loader at another file, or set it to "" / "off" to force the
-# static sprites (handy for previews of what a fresh clone shows).
+# static sprites (handy for previews of what a fresh install shows).
 ENV_VAR = "MINITOO_CLAWDMETER_ANIMATIONS"
 
 RGB = Tuple[int, int, int]
@@ -83,13 +92,30 @@ class Animation:
         return img
 
 
+def user_path() -> str:
+    """Where tools/build_animations.py writes the file by default."""
+    return os.path.join(config.config_dir(), FILE_NAME)
+
+
+def search_paths() -> List[str]:
+    """Default places of the file, in the order they are tried."""
+    return [user_path(), PACKAGE_PATH]
+
+
+def local_file() -> Optional[str]:
+    """The default animation file that exists (the first of search_paths()),
+    or None. Ignores use_file() and the environment variable."""
+    return next((path for path in search_paths() if os.path.isfile(path)), None)
+
+
 def _configured_path() -> Optional[str]:
     if _override is not _UNSET:
         return _override or None
     env = os.environ.get(ENV_VAR)
     if env is not None:
         return None if env.strip().lower() in ("", "0", "off", "none", "false") else env
-    return DEFAULT_PATH
+    # Decided on every call (two stats): a file built while a process runs is picked up.
+    return local_file() or user_path()
 
 
 def use_file(path=_UNSET) -> None:
@@ -97,8 +123,8 @@ def use_file(path=_UNSET) -> None:
 
     ``use_file("/some/file.json")`` loads that file, ``use_file("")`` or
     ``use_file(None)`` disables it (static sprites only) and ``use_file()``
-    goes back to the default (``$MINITOO_CLAWDMETER_ANIMATIONS`` or the file
-    next to this module).
+    goes back to the default (``$MINITOO_CLAWDMETER_ANIMATIONS``, else the
+    first of search_paths() that exists).
     """
     global _override
     _override = _UNSET if path is _UNSET else (path or "")

@@ -103,7 +103,8 @@ class ParserTest(CliCase):
         parser = cli.build_parser()
         choices = parser._subparsers._group_actions[0].choices  # noqa: SLF001
         expected = {"configure", "list-devices", "preview", "show", "brightness", "test", "hook", "sync",
-                    "status", "doctor", "watch-usage", "install-hooks", "uninstall-hooks"}
+                    "status", "doctor", "watch-usage", "install-hooks", "uninstall-hooks",
+                    "setup", "build-helper", "listen"}
         self.assertEqual(set(choices), expected)
         self.assertNotIn("gauge", choices)
 
@@ -382,16 +383,16 @@ class ListDevicesTest(CliCase):
     SAMPLE = {"SPBluetoothDataType": [{
         "controller_properties": {"controller_address": "00:11:22:33:44:55"},
         "device_connected": [
-            {"Some Mouse": {"device_address": "D5:F2:96:A5:80:DD"}},
+            {"Some Mouse": {"device_address": "11:22:33:44:55:66"}},
             {"Divoom MiniToo-Audio": {"device_address": "AA:BB:CC:DD:EE:FF", "device_rssi": -46}},
         ],
-        "device_not_connected": [{"Headphones": {"device_address": "48:E1:5C:E9:7B:46"}}],
+        "device_not_connected": [{"Headphones": {"device_address": "12:34:56:78:9A:BC"}}],
     }]}
 
     def test_parse(self):
         devices = cli.parse_bluetooth(self.SAMPLE)
         self.assertIn(("Divoom MiniToo-Audio", "AA-BB-CC-DD-EE-FF", True), devices)
-        self.assertIn(("Headphones", "48-E1-5C-E9-7B-46", False), devices)
+        self.assertIn(("Headphones", "12-34-56-78-9A-BC", False), devices)
         self.assertEqual(cli.parse_bluetooth({}), [])
 
     def test_output_marks_minitoo(self):
@@ -401,6 +402,68 @@ class ListDevicesTest(CliCase):
         self.assertIn("MiniToo", lines[1])
         self.assertIn("<-- MiniToo", lines[1])
         self.assertIn("configure --mac AA-BB-CC-DD-EE-FF", out)
+
+
+class ListenTest(CliCase):
+    KEEPALIVE = bytes.fromhex("010d0004f75511223302445566773b0302")  # synthetic payload
+    VOLUME = bytes.fromhex("01060004095508700002")
+
+    def fake_transport(self, calls):
+        test = self
+
+        class Transport:
+            def connect(self):
+                pass
+
+            def run_job(self, packets, expect=None, listen=0.0, on_rx=None, show_keepalives=False):
+                calls.append({"packets": list(packets), "listen": listen,
+                              "lock_free": sync.lock_free(sync.DEVICE_LOCK),
+                              "env": os.environ.get("MINITOO_SEND_CAPTURE")})
+                for frame in (test.VOLUME, test.KEEPALIVE, test.KEEPALIVE):
+                    on_rx(frame)
+                return {"ok": True}
+
+        def factory(transport, mac, channel=1, **options):
+            calls.append({"factory": (transport, mac, channel, options)})
+            return Transport()
+
+        return factory
+
+    def test_listen_saves_a_masked_capture_and_sends_nothing(self):
+        self.configure_device()
+        path = os.path.join(self.tmp, "capture.jsonl")
+        calls = []
+        with mock.patch("minitoo_clawdmeter.transport.make_transport", self.fake_transport(calls)):
+            code, out, err = self.run_cli("listen", "--seconds", "5", "-o", path)
+        self.assertEqual(code, 0, err)
+        transport, mac, _, options = calls[0]["factory"]
+        self.assertEqual(options, {"process_retries": 1})  # drops come back to the listen loop
+        job = calls[1]
+        self.assertEqual(job["packets"], [])
+        self.assertAlmostEqual(job["listen"], 5.0, delta=0.5)
+        self.assertFalse(job["lock_free"])  # the device lock is held while listening...
+        self.assertEqual(job["env"], "1")
+        self.assertTrue(sync.lock_free(sync.DEVICE_LOCK))  # ...and released afterwards
+        self.assertNotIn("MINITOO_SEND_CAPTURE", os.environ)
+        self.assertIn("volume 8 (answer to our probe)", out)
+        self.assertEqual(out.count("keepalive 11 22"), 1)  # the repeat is hidden on screen
+        self.assertIn("3 frame(s)", out)
+        with open(path) as fh:
+            records = [json.loads(line) for line in fh]
+        self.assertEqual(records[0]["type"], "meta")
+        self.assertEqual(records[-1]["type"], "summary")
+        self.assertEqual(sum(1 for r in records if r.get("kind") == "frame"), 3)
+        with open(path) as fh:
+            self.assertNotIn(mac, fh.read())
+
+    def test_listen_needs_a_device_and_sane_seconds(self):
+        code, _, err = self.run_cli("listen")
+        self.assertEqual(code, 1)
+        self.assertIn("no device configured", err)
+        self.configure_device()
+        for bad in ("0", "-3", str(cli.LISTEN_MAX_S + 1)):
+            code, _, _ = self.run_cli("listen", "--seconds", bad)
+            self.assertEqual(code, 2, bad)
 
 
 if __name__ == "__main__":
