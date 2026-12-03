@@ -5,7 +5,7 @@ combined state of every Claude Code session open on your computer, and your
 usage meters (5-hour session, 7-day, and per-model weekly limits). When a session
 needs you, a big alert takes over the screen.
 
-![All screens, rendered with the bundled static sprites](previews/states.png)
+![All screens as they look with the optional Clawd animations](previews/states-animations.png)
 
 *Unofficial. Not affiliated with or endorsed by Anthropic or Divoom.* A fork of
 [ismkdc/ditoo-clawdmeter](https://github.com/ismkdc/ditoo-clawdmeter), ported
@@ -205,12 +205,12 @@ hook could identify that process (checked at the next event of any session).
 The "waiting for your input" notification Claude Code sends about a minute
 after every stop is deliberately treated as idle, not waiting.
 
-![Working: Clawd at a laptop, 7D and FABLE meters sharing one reset line](previews/working-7d-fable.png)
-![Waiting: amber banner with the message, Clawd below, session counts](previews/waiting-attention.png)
-![Sleep: Clawd asleep with 7D and FABLE meters](previews/sleep.png)
-![Idle with two meters that reset at different times (5H and 7D), each with its own countdown](previews/idle-5h-7d.png)
+![Working: Clawd typing, 7D and FABLE meters sharing one reset line](previews/working-7d-fable.gif)
+![Waiting: amber banner with the message, Clawd below, session counts](previews/waiting-attention.gif)
+![Sleep: Clawd asleep with 7D and FABLE meters](previews/sleep.gif)
+![Idle with two meters that reset at different times (5H and 7D), each with its own countdown](previews/idle-5h-7d.gif)
 
-*Enlarged 4x, with example values. Working and sleep show 7D plus a per-model
+*Enlarged 3x, with example values and the optional Clawd animations (see [Animations](#animations)). Working and sleep show 7D plus a per-model
 meter (FABLE) resetting together, hence the single `RESETS IN ...` line; the
 last one shows 5H and 7D with a countdown each. The waiting screen has no
 meters.*
@@ -299,13 +299,18 @@ writes there again, `-o` anywhere). Do not commit or redistribute it.
 `python3 previews/make_previews.py` regenerates `previews/states.png` and, if a
 local file exists, a git-ignored `previews/local/` folder.
 
-All the screenshots in this README are rendered with the bundled sprites only.
-The single-scene ones were made with the animation file disabled, for example:
+The screenshots at the top of this README show the screen with those optional
+animations, as it looks once you have generated them. A fresh install, without
+the animation file, draws the bundled static sprites instead:
+
+![All screens with the bundled static sprites](previews/states.png)
+
+The single-scene screenshots were made with `preview`, for example:
 
 ```bash
-MINITOO_CLAWDMETER_ANIMATIONS=off minitoo-clawdmeter preview working \
-    --working 2 --idle 1 --meter 7D:44:3240 --meter FABLE:52:3240 --scale 4 \
-    -o previews/working-7d-fable.png
+minitoo-clawdmeter preview working \
+    --working 2 --idle 1 --meter 7D:44:3240 --meter FABLE:52:3240 --scale 3 \
+    -o previews/working-7d-fable.gif
 ```
 
 (`MINITOO_CLAWDMETER_ANIMATIONS` points to another animation file; `off`
